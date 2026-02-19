@@ -2,9 +2,6 @@
 PrivateKey = {{ wireguard.private_key }}
 Address = {{ wireguard.address }}
 ListenPort = {{ wireguard.listen_port | default(wireguard_listen_port_default) }}
-# Open the FORWARD chain for multi-hop routing (ip_forward is set by Ansible).
-PostUp = iptables -A FORWARD -i %i -j ACCEPT; iptables -A FORWARD -o %i -j ACCEPT
-PreDown = iptables -D FORWARD -i %i -j ACCEPT; iptables -D FORWARD -o %i -j ACCEPT
 
 {% if wireguard.dns is defined -%}
 DNS = {{ wireguard.dns if wireguard.dns is string else wireguard.dns | join(',') }}

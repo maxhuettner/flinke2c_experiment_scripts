@@ -51,3 +51,19 @@
         name: "wg-quick@{{ wireguard.interface | default(wireguard_interface_default) }}"
         enabled: true
         state: started
+
+    # FORWARD chain rules are set here, not in wg-quick PostUp: iptables
+    # inside the service start hangs on fresh Ubuntu 22.04.
+    - name: Allow forwarding through WireGuard interface (inbound)
+      ansible.builtin.iptables:
+        chain: FORWARD
+        in_interface: "{{ wireguard.interface | default(wireguard_interface_default) }}"
+        jump: ACCEPT
+        state: present
+
+    - name: Allow forwarding through WireGuard interface (outbound)
+      ansible.builtin.iptables:
+        chain: FORWARD
+        out_interface: "{{ wireguard.interface | default(wireguard_interface_default) }}"
+        jump: ACCEPT
+        state: present
