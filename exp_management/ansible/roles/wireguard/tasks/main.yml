@@ -2,29 +2,33 @@
 - name: Skip WireGuard configuration when metadata is missing
   ansible.builtin.debug:
     msg: "WireGuard metadata not provided for {{ inventory_hostname }}, skipping."
-  when: wireguard is not defined
+  when: wireguard_interfaces is not defined
   tags: ['wireguard']
 
 - name: Configure WireGuard
-  when: wireguard is defined
+  when: wireguard_interfaces is defined
   tags: ['wireguard']
   block:
     - name: Install WireGuard packages
       ansible.builtin.package:
-        name: "{{ wireguard_package_map.get(ansible_distribution, wireguard_package_map.get(ansible_os_family, 'wireguard')) }}"
+        name: "{{ wireguard_package_map.get(ansible_facts['distribution'], wireguard_package_map.get(ansible_facts['os_family'], 'wireguard')) }}"
         state: present
 
     # IP forwarding, needed for multi-hop paths through intermediate nodes.
-    - name: Enable IPv4 forwarding (persistent via sysctl.d)
+    - name: Enable IPv4 forwarding and L4 ECMP hashing (persistent via sysctl.d)
       ansible.builtin.copy:
         dest: /etc/sysctl.d/99-wireguard-forward.conf
-        content: "net.ipv4.ip_forward = 1\n"
+        content: |
+          net.ipv4.ip_forward = 1
+          # Use L4 (src/dst IP + port + proto) for ECMP nexthop selection so
+          # different flows between the same pair of nodes can take different paths.
+          net.ipv4.fib_multipath_hash_policy = 1
         owner: root
         group: root
         mode: "0644"
       register: _sysctl_file
 
-    - name: Apply IPv4 forwarding sysctl
+    - name: Apply sysctl settings
       ansible.builtin.command: sysctl -p /etc/sysctl.d/99-wireguard-forward.conf
       when: _sysctl_file is changed
       changed_when: true
@@ -37,33 +41,100 @@
         group: root
         mode: "0750"
 
-    - name: Render WireGuard configuration
+    # One WireGuard interface per direct neighbor (single peer), with AllowedIPs
+    # for all destinations reached via that neighbor.
+    - name: Render WireGuard configurations
       ansible.builtin.template:
         src: wg.conf.j2
-        dest: "/etc/wireguard/{{ wireguard.interface | default(wireguard_interface_default) }}.conf"
+        dest: "/etc/wireguard/{{ iface.interface }}.conf"
         owner: root
         group: root
         mode: "0600"
-      notify: Restart WireGuard
+      loop: "{{ wireguard_interfaces }}"
+      loop_control:
+        loop_var: iface
+      notify:
+        - Restart WireGuard
+        - Restart ECMP routes
 
-    - name: Enable WireGuard service
+    # Remove the legacy wg0 interface, it holds port 51820 which the first
+    # wg_{neighbor} interface needs.
+    - name: Stop legacy wg0 service
       ansible.builtin.service:
-        name: "wg-quick@{{ wireguard.interface | default(wireguard_interface_default) }}"
+        name: wg-quick@wg0
+        enabled: false
+        state: stopped
+      failed_when: false
+
+    - name: Remove legacy wg0 configuration
+      ansible.builtin.file:
+        path: /etc/wireguard/wg0.conf
+        state: absent
+
+    - name: Clear failed service state so systemd will attempt a fresh start
+      ansible.builtin.command: >
+        systemctl reset-failed wg-quick@{{ iface.interface }}
+      failed_when: false
+      changed_when: false
+      loop: "{{ wireguard_interfaces }}"
+      loop_control:
+        loop_var: iface
+
+    - name: Enable WireGuard services
+      ansible.builtin.service:
+        name: "wg-quick@{{ iface.interface }}"
         enabled: true
         state: started
+      loop: "{{ wireguard_interfaces }}"
+      loop_control:
+        loop_var: iface
+
+    # ECMP routes, applied by a oneshot service after all wg-quick interfaces are up.
+    - name: Install ECMP routes script
+      ansible.builtin.template:
+        src: ecmp-routes.sh.j2
+        dest: /etc/wireguard/apply-ecmp-routes.sh
+        owner: root
+        group: root
+        mode: "0755"
+      when: wireguard_ecmp_routes | default([]) | length > 0
+      notify: Restart ECMP routes
+
+    - name: Install ECMP routes systemd service
+      ansible.builtin.template:
+        src: ecmp-routes.service.j2
+        dest: /etc/systemd/system/wg-ecmp-routes.service
+        owner: root
+        group: root
+        mode: "0644"
+      when: wireguard_ecmp_routes | default([]) | length > 0
+      notify: Restart ECMP routes
+
+    - name: Enable and start ECMP routes service
+      ansible.builtin.service:
+        name: wg-ecmp-routes
+        enabled: true
+        state: started
+      when: wireguard_ecmp_routes | default([]) | length > 0
 
     # FORWARD chain rules are set here, not in wg-quick PostUp: iptables
     # inside the service start hangs on fresh Ubuntu 22.04.
     - name: Allow forwarding through WireGuard interface (inbound)
       ansible.builtin.iptables:
         chain: FORWARD
-        in_interface: "{{ wireguard.interface | default(wireguard_interface_default) }}"
+        in_interface: "{{ iface.interface }}"
         jump: ACCEPT
         state: present
+      loop: "{{ wireguard_interfaces }}"
+      loop_control:
+        loop_var: iface
 
     - name: Allow forwarding through WireGuard interface (outbound)
       ansible.builtin.iptables:
         chain: FORWARD
-        out_interface: "{{ wireguard.interface | default(wireguard_interface_default) }}"
+        out_interface: "{{ iface.interface }}"
         jump: ACCEPT
         state: present
+      loop: "{{ wireguard_interfaces }}"
+      loop_control:
+        loop_var: iface
