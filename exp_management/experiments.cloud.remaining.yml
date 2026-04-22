@@ -25,9 +25,9 @@
 repetitions: 11
 
 experiments:
-  # - name: flink_q2_cloud
-  #   system: flink
-  #   query: q2
+  - name: flink_q2_cloud
+    system: flink
+    query: q2
 
   - name: flink_q3_cloud
     system: flink
