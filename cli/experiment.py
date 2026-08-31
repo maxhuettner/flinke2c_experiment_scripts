@@ -19,6 +19,9 @@ Per-query extra args and task slot counts are read from
 exp_management/configs/flink/query_config.yml and can be overridden with
 `num_task_slots` in the experiment YAML.
 
+`source_schema: nes` (system: flink only) makes the TCP source emit the NES
+field set and loads setup_nes.sql. Use it with a `_nes` query (e.g. q1_nes).
+
 Usage:
     sim experiment \\
         -f config/topologies/edge-to-cloud.json \\
@@ -107,11 +110,15 @@ class ExperimentSpec:
     system: str = "flink"
     query: str = ""
     repetitions: int = 1
-    placement_method: str = ""      # "" or e.g. "TOP_DOWN"
+    placement_method: str = ""      # "" or e.g. "TOP_DOWN"; nes: see NES_PLACEMENT_STRATEGY_MAP
     num_task_slots: Optional[int] = None
     bid_src_extra_arg: Optional[str] = None
     max_query_runtime: Optional[int] = None  # milliseconds; cancel Flink job via REST when exceeded
     graphml_file: str = ""          # explicit graphml filename in coordinator dir, e.g. "cloud.graphml"
+    source_schema: str = ""         # "" (full schema) or "nes" (NES field set)
+    nes_num_slots: Optional[int] = None  # numberOfSlots for NES workers; None = unlimited
+    nes_coordinator_num_slots: int = 1   # numberOfSlots for the NES coordinator's own worker role
+    flink_rocksdb: Optional[bool] = None  # state.backend: rocksdb (flink only); None = on
 
 
 @dataclass
@@ -122,6 +129,26 @@ class NodeInfo:
     node_type: str  # "source" / "sink" / "compute"
     address: str    # overlay/topology address
     speed: Optional[int] = None  # CPU cap in % (e.g. 50 -> --cpus 0.50)
+    instance_type: str = "t3.micro"  # cloud instance type, from topology (for memory sizing)
+
+
+# Total RAM (MiB) of the EC2 instance types used in config/topologies/*.json.
+AWS_INSTANCE_MEMORY_MB: dict[str, int] = {
+    "t3.micro": 1024,
+    "t4g.medium": 4096,
+    "m6g.medium": 4096,
+    "c6g.medium": 2048,
+    "c6g.large": 4096,
+}
+
+
+def _flink_process_memory_mb(instance_type: str, fraction: float, fallback_mb: int) -> int:
+    """Flink process memory (MiB) as a fraction of total RAM; fallback_mb for
+    unknown instance types."""
+    total = AWS_INSTANCE_MEMORY_MB.get(instance_type)
+    if total is None:
+        return fallback_mb
+    return int(total * fraction)
 
 
 class FlinkJobRetryableError(RuntimeError):
@@ -137,6 +164,9 @@ def load_experiments(path: str) -> list[ExperimentSpec]:
     global_num_task_slots = raw.get("num_task_slots")
     global_bid_src_extra_arg = raw.get("bid_src_extra_arg")
     global_max_query_runtime = raw.get("max_query_runtime")
+    global_nes_num_slots = raw.get("nes_num_slots")
+    global_nes_coordinator_num_slots = raw.get("nes_coordinator_num_slots", 1)
+    global_flink_rocksdb = raw.get("flink_rocksdb")
     return [
         ExperimentSpec(
             name=e["name"],
@@ -148,6 +178,12 @@ def load_experiments(path: str) -> list[ExperimentSpec]:
             bid_src_extra_arg=e.get("bid_src_extra_arg", global_bid_src_extra_arg),
             max_query_runtime=e.get("max_query_runtime", global_max_query_runtime),
             graphml_file=e.get("graphml_file", ""),
+            source_schema=e.get("source_schema", ""),
+            nes_num_slots=e.get("nes_num_slots", global_nes_num_slots),
+            nes_coordinator_num_slots=int(
+                e.get("nes_coordinator_num_slots", global_nes_coordinator_num_slots)
+            ),
+            flink_rocksdb=e.get("flink_rocksdb", global_flink_rocksdb),
         )
         for e in raw.get("experiments", [])
     ]
@@ -222,6 +258,7 @@ def load_nodes(topology_file: str) -> dict[str, NodeInfo]:
             node_type=topo.node_type.lower(),
             address=topo.address,
             speed=topo.speed,
+            instance_type=topo.instance_type,
         )
     return nodes
 
@@ -1487,7 +1524,11 @@ def _coordinator_config(
     jm_address: str,
     placement_method: str = "",
     graphml_path: str = "",
+    instance_type: str = "t3.micro",
+    use_rocksdb: bool = True,
 ) -> str:
+    # JM shares its node with tcp-sink, so it gets half the instance memory.
+    jm_memory_mb = _flink_process_memory_mb(instance_type, fraction=0.5, fallback_mb=600)
     lines = [
         "parallelism:",
         "  default: 1",
@@ -1518,7 +1559,7 @@ def _coordinator_config(
         "    port: 6123",
         "  memory:",
         "    process:",
-        "      size: 600m",
+        f"      size: {jm_memory_mb}m",
         "",
         "rest:",
         f"  address: {jm_address}",
@@ -1534,43 +1575,31 @@ def _coordinator_config(
             "",
         ]
     lines += [
+        # keep GC heap-layout tuning, no verbose GC logging
         "env:",
         "  java:",
         "    opts:",
         "      all: >-",
-        "        -verbose:gc -XX:NewRatio=3 -XX:+PrintGCDetails -XX:+PrintGCDateStamps"
-        " -XX:ParallelGCThreads=4 --add-opens=java.base/java.util=ALL-UNNAMED",
-        "      jobmanager: >-",
-        "        -Xms256m -Xmx768m",
-        "        -Xloggc:$FLINK_LOG_DIR/jobmanager-gc.log",
-        "        -XX:+UseGCLogFileRotation -XX:NumberOfGCLogFiles=2 -XX:GCLogFileSize=512M",
-        "      taskmanager: >-",
-        "        -Xloggc:$FLINK_LOG_DIR/taskmanager-gc.log",
-        "        -XX:+UseGCLogFileRotation -XX:NumberOfGCLogFiles=2 -XX:GCLogFileSize=512M",
+        "        -XX:NewRatio=3 -XX:ParallelGCThreads=4"
+        " --add-opens=java.base/java.util=ALL-UNNAMED",
         "",
-        "state:",
-        "  backend:",
-        "    type: rocksdb",
-        "    incremental: true",
-        "    local-recovery: true",
-        "  checkpoints:",
-        "    dir: file:///tmp/checkpoint",
-        "",
-        "state.backend.rocksdb.localdir: /tmp",
-        "",
-        "execution:",
-        "  checkpointing:",
-        "    interval: 180000",
-        "    mode: EXACTLY_ONCE",
-        "    checkpoints-after-tasks-finish:",
-        "      enabled: false",
-        "",
+    ]
+    # Checkpointing stays disabled. use_rocksdb keeps q4's 24h window state
+    # off-heap (on-heap state can hit GC/heartbeat timeouts).
+    if use_rocksdb:
+        lines += [
+            "state:",
+            "  backend:",
+            "    type: rocksdb",
+            "",
+            "state.backend.rocksdb.localdir: /tmp",
+            "",
+        ]
+    lines += [
         "table:",
         "  exec:",
         "    mini-batch:",
-        "      enabled: true",
-        "      allow-latency: 2s",
-        "      size: 50000",
+        "      enabled: false",
         "  optimizer:",
         "    distinct-agg:",
         "      split:",
@@ -1579,7 +1608,14 @@ def _coordinator_config(
     return "\n".join(lines) + "\n"
 
 
-def _worker_config(jm_address: str, tm_host: str, task_slots: int) -> str:
+def _worker_config(
+    jm_address: str,
+    tm_host: str,
+    task_slots: int,
+    instance_type: str = "t3.micro",
+) -> str:
+    # dedicated TM node: almost all instance memory, some left for OS/Docker
+    tm_memory_mb = _flink_process_memory_mb(instance_type, fraction=0.85, fallback_mb=1728)
     lines = [
         "env:",
         "  java:",
@@ -1617,7 +1653,7 @@ def _worker_config(jm_address: str, tm_host: str, task_slots: int) -> str:
         f"  numberOfTaskSlots: {task_slots}",
         "  memory:",
         "    process:",
-        "      size: 1728m",
+        f"      size: {tm_memory_mb}m",
         "",
         "parallelism:",
         "  default: 1",
@@ -1641,9 +1677,26 @@ def _worker_config(jm_address: str, tm_host: str, task_slots: int) -> str:
 
 # NES config generators
 
-def _nes_coordinator_config(coordinator_host: str) -> str:
+def _nes_coordinator_config(
+    coordinator_host: str,
+    latency: bool = True,
+    num_slots: Optional[int] = 1,
+) -> str:
+    # latency_ts is only on the wire when the source runs with --latency.
+    lat = (
+        "      - name: latency_ts\n"
+        "        type: INT64\n"
+        if latency
+        else ""
+    )
+    # num_slots caps operators per node; None = NES default (unlimited).
+    # Too low (e.g. 1) can hang TopDown placement in OPTIMIZING.
+    slots = f"  numberOfSlots: {num_slots}\n" if num_slots is not None else ""
     return f"""\
 logLevel: LOG_ERROR
+
+optimizer:
+   distributedJoinOptimizationMode: MATRIX
 
 restIp: 127.0.0.1
 coordinatorHost: {coordinator_host}
@@ -1655,7 +1708,7 @@ worker:
   numberOfBuffersInGlobalBufferManager: 4096
   numberOfBuffersInSourceLocalBufferPool: 1024
   bufferSizeInBytes: 262144
-
+#{slots}
   queryCompiler:
     maxHashTableSize: 2147483648
     joinStrategy: HASH_JOIN_LOCAL
@@ -1676,14 +1729,14 @@ logicalSources:
         type: FLOAT64
       - name: dateTime
         type: INT64
-
+{lat}
   - logicalSourceName: persons
     fields:
       - name: id
         type: INT64
       - name: dateTime
         type: INT64
-
+{lat}
   - logicalSourceName: auctions
     fields:
       - name: id
@@ -1700,14 +1753,16 @@ logicalSources:
         type: INT64
       - name: category
         type: INT64
-"""
+{lat}"""
 
 
 def _nes_worker_config(
     worker_host: str,
     coordinator_host: str,
     source_host: Optional[str] = None,
+    num_slots: Optional[int] = None,
 ) -> str:
+    slots = f"numberOfSlots: {num_slots}\n" if num_slots is not None else ""
     cfg = f"""\
 logLevel: LOG_ERROR
 localWorkerHost: {worker_host}
@@ -1715,6 +1770,7 @@ coordinatorHost: {coordinator_host}
 numberOfBuffersInGlobalBufferManager: 4096
 numberOfBuffersInSourceLocalBufferPool: 1024
 bufferSizeInBytes: 262144
+#{slots}
 
 queryCompiler:
   maxHashTableSize: 2147483648
@@ -2126,7 +2182,9 @@ async def _run_flink_experiment(
 
     # Load SQL
     query_sql_path = QUERIES_DIR / f"{exp.query}.sql"
-    setup_sql_path = QUERIES_DIR / "setup.sql"
+    setup_sql_path = QUERIES_DIR / (
+        "setup_nes.sql" if exp.source_schema == "nes" else "setup.sql"
+    )
     if not query_sql_path.exists():
         raise FileNotFoundError(f"Query file not found: {query_sql_path}")
     combined_sql = ""
@@ -2165,9 +2223,12 @@ async def _run_flink_experiment(
             print(f"  Generating graphml dynamically (no static file found: {static_path})")
 
     graphml_path    = f"/conf/{graphml_filename}" if graphml_filename else ""
-    coordinator_cfg = _coordinator_config(snk.address, exp.placement_method, graphml_path)
+    use_rocksdb     = exp.flink_rocksdb if exp.flink_rocksdb is not None else True
+    coordinator_cfg = _coordinator_config(
+        snk.address, exp.placement_method, graphml_path, snk.instance_type, use_rocksdb
+    )
     worker_cfgs     = {
-        wn.id: _worker_config(snk.address, wn.address, task_slots)
+        wn.id: _worker_config(snk.address, wn.address, task_slots, wn.instance_type)
         for wn in worker_nodes
     }
 
@@ -2180,7 +2241,8 @@ async def _run_flink_experiment(
     jm_name      = f"flink-jm-{exp_id}"
     tm_names     = {wn.id: f"flink-tm-{wn.id}-{exp_id}" for wn in worker_nodes}
 
-    system_flag = "--system nes" if exp.system == "nes" else ""
+    # source_schema decides which field set the TCP source emits.
+    system_flag = f"--system {exp.source_schema}" if exp.source_schema else ""
     start_with_rep_arg = (
         f"--start-with-rep {start_with_rep}" if start_with_rep is not None else ""
     )
@@ -2475,9 +2537,12 @@ async def _run_flink_profile_query(
     graphml_filename: str = ""
 
     graphml_path = f"/conf/{graphml_filename}" if graphml_filename else ""
-    coordinator_cfg = _coordinator_config(snk.address, profile_placement_method, graphml_path)
+    use_rocksdb = exp.flink_rocksdb if exp.flink_rocksdb is not None else True
+    coordinator_cfg = _coordinator_config(
+        snk.address, profile_placement_method, graphml_path, snk.instance_type, use_rocksdb
+    )
     worker_cfgs = {
-        wn.id: _worker_config(snk.address, wn.address, task_slots)
+        wn.id: _worker_config(snk.address, wn.address, task_slots, wn.instance_type)
         for wn in worker_nodes
     }
 
@@ -2749,6 +2814,20 @@ async def _run_flink_profile_query(
 
 # NES experiment logic
 
+# placement_method -> NES PlacementStrategy name for /execute-query ("" -> TopDown).
+NES_PLACEMENT_STRATEGY_MAP = {
+    "": "TopDown",
+    "TOP_DOWN": "TopDown",
+    "BOTTOM_UP": "BottomUp",
+    "IFCOP": "IFCOP",
+    "ILP": "ILP",
+    "ML_HEURISTIC": "MlHeuristic",
+    "ELEGANT_PERFORMANCE": "ELEGANT_PERFORMANCE",
+    "ELEGANT_ENERGY": "ELEGANT_ENERGY",
+    "ELEGANT_BALANCED": "ELEGANT_BALANCED",
+}
+
+
 async def _run_nes_repetition(
     *,
     rep: int,
@@ -2763,7 +2842,8 @@ async def _run_nes_repetition(
     rep_start = int(time.time())
     print(f"\n--- Repetition {rep}/{total_reps} ---")
 
-    payload = _json.dumps({"userQuery": query_str, "placement": "TopDown"})
+    nes_placement = NES_PLACEMENT_STRATEGY_MAP.get(exp.placement_method.strip().upper(), "TopDown")
+    payload = _json.dumps({"userQuery": query_str, "placement": nes_placement})
     curl_cmd = (
         f"curl -s -X POST http://127.0.0.1:{NES_REST_PORT}/v1/nes/query/execute-query"
         f" -H 'Content-Type: application/json'"
@@ -2794,7 +2874,12 @@ async def _run_nes_experiment(
     start_with_rep: Optional[int] = None,
     latency: bool = True,
 ) -> None:
-    query_path = NES_QUERIES_DIR / f"{exp.query}.txt"
+    # q4/q5 reference latency_ts and need a _nolatency variant for --no-latency.
+    query_path = NES_QUERIES_DIR / (
+        f"{exp.query}_nolatency.txt" if not latency else f"{exp.query}.txt"
+    )
+    if not query_path.exists():
+        query_path = NES_QUERIES_DIR / f"{exp.query}.txt"
     if not query_path.exists():
         raise FileNotFoundError(f"NES query file not found: {query_path}")
     query_str = _rewrite_nes_query_sink_host(
@@ -2802,8 +2887,10 @@ async def _run_nes_experiment(
         snk.address,
     )
 
-    # Build configs
-    coordinator_cfg = _nes_coordinator_config(snk.address)
+    # Build configs (nes_coordinator_num_slots: coordinator, nes_num_slots: workers).
+    coordinator_cfg = _nes_coordinator_config(
+        snk.address, latency, num_slots=exp.nes_coordinator_num_slots
+    )
     # Workers: first compute node gets physicalSources pointing to src
     worker_cfgs: dict[str, str] = {}
     for idx, wn in enumerate(worker_nodes):
@@ -2812,6 +2899,7 @@ async def _run_nes_experiment(
             worker_host=wn.address,
             coordinator_host=snk.address,
             source_host=source_host,
+            num_slots=exp.nes_num_slots,
         )
 
     exp_id    = f"{exp.name}-{int(time.time())}"
