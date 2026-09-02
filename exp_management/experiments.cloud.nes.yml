@@ -33,39 +33,41 @@
 # Per-query extra arguments (e.g. --num-events, num_task_slots) are read from
 # exp_management/configs/flink/query_config.yml and can be overridden here.
 
-repetitions: 3
-flink_rocksdb: false  # heap sized from the instance type, without RocksDB
+repetitions: 5
+flink_rocksdb: false
 
 experiments:
-  # - name: nes_q1_cloud
-  #   system: nes
-  #   query: q1
-  #   placement_method: TOP_DOWN
-  #   nes_num_slots: 2
+  - name: nes_q1_cloud
+    system: nes
+    query: q1
+    placement_method: TOP_DOWN
+    nes_num_slots: 2
 
-  # - name: nes_q4_cloud
-  #   system: nes
-  #   query: q4
-  #   placement_method: TOP_DOWN
-  #   nes_num_slots: 6
+  - name: nes_q4_cloud
+    system: nes
+    query: q4
+    placement_method: TOP_DOWN
+    nes_num_slots: 8
+    nes_coordinator_num_slots: 2
 
-  # - name: nes_q5_cloud
-  #   system: nes
-  #   query: q5
-  #   placement_method: TOP_DOWN
-  #   nes_num_slots: 5
+  - name: nes_q5_cloud
+    system: nes
+    query: q5
+    placement_method: TOP_DOWN
+    nes_num_slots: 10
+    nes_coordinator_num_slots: 2
 
-  # - name: flink_q1_nes
-  #   system: flink
-  #   query: q1_nes
-  #   source_schema: nes
+  - name: flink_q1_nes_cloud
+    system: flink
+    query: q1_nes
+    source_schema: nes
 
-  - name: flink_q4_nes
+  - name: flink_q4_nes_cloud
     system: flink
     query: q4_nes
     source_schema: nes
 
-  # - name: flink_q5_nes
-  #   system: flink
-  #   query: q5_nes
-  #   source_schema: nes
+  - name: flink_q5_nes_cloud
+    system: flink
+    query: q5_nes
+    source_schema: nes

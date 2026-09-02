@@ -84,6 +84,7 @@ NES_COORDINATOR_IMAGE = "maxhue/nes-coordinator"
 NES_WORKER_IMAGE      = "maxhue/nes-worker"
 NES_REST_PORT         = 8081
 NES_CLUSTER_READY_TIMEOUT = 120  # seconds to wait for NES topology workers
+NES_QUERY_PLACEMENT_TIMEOUT = 60  # seconds to wait for a submitted query to leave REGISTERED/OPTIMIZING
 
 READY_SIGNAL = "Reading & binary encoding done"
 DONE_SIGNAL  = "All connections closed, stopping logger"
@@ -119,6 +120,8 @@ class ExperimentSpec:
     nes_num_slots: Optional[int] = None  # numberOfSlots for NES workers; None = unlimited
     nes_coordinator_num_slots: int = 1   # numberOfSlots for the NES coordinator's own worker role
     flink_rocksdb: Optional[bool] = None  # state.backend: rocksdb (flink only); None = on
+    nes_restart_after_stop: Optional[bool] = None  # nes only: restart coordinator+workers between
+                                     # repetitions (stopped queries keep their slots)
 
 
 @dataclass
@@ -141,6 +144,11 @@ AWS_INSTANCE_MEMORY_MB: dict[str, int] = {
     "c6g.large": 4096,
 }
 
+# NES buffer-pool/hash-table sizing, see _nes_memory_budget_mb.
+NES_PROCESS_OVERHEAD_MB = 256
+NES_MIN_AVAILABLE_MB = 128
+NES_BUFFER_SIZE_BYTES = 262144
+
 
 def _flink_process_memory_mb(instance_type: str, fraction: float, fallback_mb: int) -> int:
     """Flink process memory (MiB) as a fraction of total RAM; fallback_mb for
@@ -149,6 +157,22 @@ def _flink_process_memory_mb(instance_type: str, fraction: float, fallback_mb: i
     if total is None:
         return fallback_mb
     return int(total * fraction)
+
+
+def _worker_memory_mb(instance_type: str) -> int:
+    """Memory budget (MiB) for a dedicated worker node. Used for Flink's
+    process.size, the docker --memory cap and NES sizing."""
+    return _flink_process_memory_mb(instance_type, fraction=0.85, fallback_mb=2048)
+
+
+def _nes_memory_budget_mb(instance_type: str) -> tuple[int, int]:
+    """(global_buffer_pool_mb, max_hash_table_mb) from _worker_memory_mb minus
+    NES_PROCESS_OVERHEAD_MB, split 1:2."""
+    total = _worker_memory_mb(instance_type)
+    available = max(total - NES_PROCESS_OVERHEAD_MB, NES_MIN_AVAILABLE_MB)
+    buffer_pool_mb = max(available // 3, 1)
+    max_hash_table_mb = available - buffer_pool_mb
+    return buffer_pool_mb, max_hash_table_mb
 
 
 class FlinkJobRetryableError(RuntimeError):
@@ -167,6 +191,7 @@ def load_experiments(path: str) -> list[ExperimentSpec]:
     global_nes_num_slots = raw.get("nes_num_slots")
     global_nes_coordinator_num_slots = raw.get("nes_coordinator_num_slots", 1)
     global_flink_rocksdb = raw.get("flink_rocksdb")
+    global_nes_restart_after_stop = raw.get("nes_restart_after_stop")
     return [
         ExperimentSpec(
             name=e["name"],
@@ -184,6 +209,7 @@ def load_experiments(path: str) -> list[ExperimentSpec]:
                 e.get("nes_coordinator_num_slots", global_nes_coordinator_num_slots)
             ),
             flink_rocksdb=e.get("flink_rocksdb", global_flink_rocksdb),
+            nes_restart_after_stop=e.get("nes_restart_after_stop", global_nes_restart_after_stop),
         )
         for e in raw.get("experiments", [])
     ]
@@ -771,6 +797,11 @@ def _cpus_flag(node: NodeInfo) -> str:
     if node.speed is not None:
         return f"--cpus {node.speed / 100:.2f}"
     return ""
+
+
+def _worker_memory_flag(node: NodeInfo) -> str:
+    """Return a --memory docker flag sized from _worker_memory_mb()."""
+    return f"--memory {_worker_memory_mb(node.instance_type)}m"
 
 
 async def _sync_source_data(
@@ -1438,18 +1469,27 @@ def _load_explicit_topology_edges(topology_file: str) -> list[tuple[str, str]]:
 def _desired_nes_topology_links(
     topology_file: str,
     worker_topology_ids: set[str],
+    sink_topology_id: str,
 ) -> list[tuple[str, str]]:
-    """Return NES parent->child links derived from source->sink topology edges."""
+    """Return NES parent->child links derived from source->sink topology edges.
+
+    sink_topology_id is the coordinator's local worker (workerId 1), so links to it are kept.
+    """
     desired_links: list[tuple[str, str]] = []
     seen_links: set[tuple[str, str]] = set()
 
     for source_id, target_id in _load_explicit_topology_edges(topology_file):
-        if source_id not in worker_topology_ids or target_id not in worker_topology_ids:
+        if target_id == sink_topology_id:
+            if source_id not in worker_topology_ids:
+                continue
+            link = (sink_topology_id, source_id)
+        elif source_id not in worker_topology_ids or target_id not in worker_topology_ids:
             continue
+        else:
+            # Topology edges flow source->sink, while NES parent-child links
+            # point upstream toward the sink: A->B becomes parent=B, child=A.
+            link = (target_id, source_id)
 
-        # Topology edges flow source->sink, while NES parent-child links point
-        # upstream toward the sink: A->B becomes parent=B, child=A.
-        link = (target_id, source_id)
         if link in seen_links:
             continue
         seen_links.add(link)
@@ -1462,18 +1502,21 @@ async def _reconcile_nes_worker_topology(
     *,
     snk_conn: asyncssh.SSHClientConnection,
     topology_file: str,
+    snk: NodeInfo,
     worker_nodes: list[NodeInfo],
     rest_payload: dict[str, Any],
 ) -> None:
     desired_links = _desired_nes_topology_links(
         topology_file,
         {worker.id for worker in worker_nodes},
+        sink_topology_id=snk.id,
     )
     if not desired_links:
         print("  NES topology has no explicit compute-to-compute links; keeping default parent assignments.")
         return
 
-    topology_to_worker_id = _map_topology_workers_to_nes_ids(rest_payload, worker_nodes)
+    # include snk, it is the coordinator's local worker
+    topology_to_worker_id = _map_topology_workers_to_nes_ids(rest_payload, worker_nodes + [snk])
     readable_mapping = ", ".join(
         f"{topology_id}={worker_id}"
         for topology_id, worker_id in sorted(topology_to_worker_id.items())
@@ -1529,7 +1572,8 @@ def _coordinator_config(
     use_rocksdb: bool = True,
 ) -> str:
     # JM shares its node with tcp-sink, so it gets half the instance memory.
-    jm_memory_mb = _flink_process_memory_mb(instance_type, fraction=0.5, fallback_mb=600)
+    # fallback_mb is for on-prem nodes without an instance type.
+    jm_memory_mb = _flink_process_memory_mb(instance_type, fraction=0.5, fallback_mb=1024)
     lines = [
         "parallelism:",
         "  default: 1",
@@ -1615,8 +1659,7 @@ def _worker_config(
     task_slots: int,
     instance_type: str = "t3.micro",
 ) -> str:
-    # dedicated TM node: almost all instance memory, some left for OS/Docker
-    tm_memory_mb = _flink_process_memory_mb(instance_type, fraction=0.85, fallback_mb=1728)
+    tm_memory_mb = _worker_memory_mb(instance_type)
     lines = [
         "env:",
         "  java:",
@@ -1682,6 +1725,7 @@ def _nes_coordinator_config(
     coordinator_host: str,
     latency: bool = True,
     num_slots: Optional[int] = 1,
+    instance_type: str = "t3.micro",
 ) -> str:
     # latency_ts is only on the wire when the source runs with --latency.
     lat = (
@@ -1693,6 +1737,10 @@ def _nes_coordinator_config(
     # num_slots caps operators per node; None = NES default (unlimited).
     # Too low (e.g. 1) can hang TopDown placement in OPTIMIZING.
     slots = f"  numberOfSlots: {num_slots}\n" if num_slots is not None else ""
+    buffer_pool_mb, max_hash_table_mb = _nes_memory_budget_mb(instance_type)
+    global_buffers = (buffer_pool_mb * 1024 * 1024) // NES_BUFFER_SIZE_BYTES
+    source_local_buffers = max(global_buffers // 4, 1)
+    max_hash_table_bytes = max_hash_table_mb * 1024 * 1024
     return f"""\
 logLevel: LOG_ERROR
 
@@ -1706,12 +1754,12 @@ restPort: {NES_REST_PORT}
 worker:
   localWorkerHost: {coordinator_host}
   coordinatorHost: {coordinator_host}
-  numberOfBuffersInGlobalBufferManager: 4096
-  numberOfBuffersInSourceLocalBufferPool: 1024
-  bufferSizeInBytes: 262144
-#{slots}
+  numberOfBuffersInGlobalBufferManager: {global_buffers}
+  numberOfBuffersInSourceLocalBufferPool: {source_local_buffers}
+  bufferSizeInBytes: {NES_BUFFER_SIZE_BYTES}
+{slots}
   queryCompiler:
-    maxHashTableSize: 2147483648
+    maxHashTableSize: {max_hash_table_bytes}
     joinStrategy: HASH_JOIN_LOCAL
     numberOfPartitions: 512
     preAllocPageCnt: 4
@@ -1762,19 +1810,24 @@ def _nes_worker_config(
     coordinator_host: str,
     source_host: Optional[str] = None,
     num_slots: Optional[int] = None,
+    instance_type: str = "t3.micro",
 ) -> str:
     slots = f"numberOfSlots: {num_slots}\n" if num_slots is not None else ""
+    buffer_pool_mb, max_hash_table_mb = _nes_memory_budget_mb(instance_type)
+    global_buffers = (buffer_pool_mb * 1024 * 1024) // NES_BUFFER_SIZE_BYTES
+    source_local_buffers = max(global_buffers // 4, 1)
+    max_hash_table_bytes = max_hash_table_mb * 1024 * 1024
     cfg = f"""\
 logLevel: LOG_ERROR
 localWorkerHost: {worker_host}
 coordinatorHost: {coordinator_host}
-numberOfBuffersInGlobalBufferManager: 4096
-numberOfBuffersInSourceLocalBufferPool: 1024
-bufferSizeInBytes: 262144
-#{slots}
+numberOfBuffersInGlobalBufferManager: {global_buffers}
+numberOfBuffersInSourceLocalBufferPool: {source_local_buffers}
+bufferSizeInBytes: {NES_BUFFER_SIZE_BYTES}
+{slots}
 
 queryCompiler:
-  maxHashTableSize: 2147483648
+  maxHashTableSize: {max_hash_table_bytes}
   joinStrategy: HASH_JOIN_LOCAL
   numberOfPartitions: 512
   preAllocPageCnt: 4
@@ -2382,6 +2435,7 @@ async def _run_flink_experiment(
                 "docker run --privileged -d --network=host",
                 f"--name {tm_names[wn.id]}",
                 _cpus_flag(wn),
+                _worker_memory_flag(wn),
                 f"-v {wh}/flinke2c-conf:/conf/",
                 tm_lib_mounts,
                 FLINK_IMAGE,
@@ -2687,6 +2741,7 @@ async def _run_flink_profile_query(
                 "docker run --privileged -d --network=host",
                 f"--name {tm_names[wn.id]}",
                 _cpus_flag(wn),
+                _worker_memory_flag(wn),
                 f"-v {wh}/flinke2c-conf:/conf/",
                 tm_lib_mounts,
                 FLINK_IMAGE,
@@ -2828,6 +2883,71 @@ NES_PLACEMENT_STRATEGY_MAP = {
     "ELEGANT_BALANCED": "ELEGANT_BALANCED",
 }
 
+# NES QueryState values before running, and terminal failure states.
+_NES_PRE_RUNNING_STATES = {"REGISTERED", "OPTIMIZING"}
+_NES_TERMINAL_FAILURE_STATES = {"STOPPED", "MARKED_FOR_FAILURE", "FAILED"}
+
+
+async def _wait_nes_query_running(
+    snk_conn: asyncssh.SSHClientConnection,
+    query_id: int,
+    timeout: float = NES_QUERY_PLACEMENT_TIMEOUT,
+) -> None:
+    """Poll NES's /query-status until the submitted query leaves REGISTERED/OPTIMIZING.
+
+    A failed placement leaves the query in OPTIMIZING without any error.
+    """
+    deadline = time.monotonic() + timeout
+    status = "UNKNOWN"
+    status_cmd = (
+        f"curl -sS http://127.0.0.1:{NES_REST_PORT}"
+        f"/v1/nes/query/query-status?queryId={query_id}"
+    )
+    while time.monotonic() < deadline:
+        rest = await snk_conn.run(status_cmd, check=False)
+        if rest.exit_status == 0 and rest.stdout:
+            try:
+                payload = _json.loads(rest.stdout)
+            except _json.JSONDecodeError:
+                payload = {}
+            if isinstance(payload, dict) and "status" in payload:
+                status = payload["status"]
+            if status in _NES_TERMINAL_FAILURE_STATES:
+                raise RuntimeError(
+                    f"NES query {query_id} entered {status} before running. "
+                    "This usually means placement failed (nes_num_slots / "
+                    "nes_coordinator_num_slots too tight for the query's "
+                    "operator count)."
+                )
+            if status not in _NES_PRE_RUNNING_STATES:
+                return
+        await asyncio.sleep(POLL_INTERVAL)
+
+    raise TimeoutError(
+        f"NES query {query_id} still {status!r} after {timeout:.0f}s. "
+        "A placement failure never changes query status (AddQueryRequest "
+        "doesn't await its placement amendment's result), so this almost "
+        "always means nes_num_slots/nes_coordinator_num_slots are too "
+        "tight for the query's operator count - raise them and retry."
+    )
+
+
+async def _stop_nes_query(snk_conn: asyncssh.SSHClientConnection, query_id: int) -> bool:
+    """Explicitly stop a finished NES query via DELETE /stop-query.
+
+    Queries that finish on their own never release their topology slots.
+    """
+    stop_cmd = (
+        f"curl -sS -X DELETE "
+        f"'http://127.0.0.1:{NES_REST_PORT}/v1/nes/query/stop-query?queryId={query_id}'"
+    )
+    rest = await snk_conn.run(stop_cmd, check=False)
+    if rest.exit_status != 0:
+        print(f"  Warning: failed to stop NES query {query_id}: {rest.stderr or rest.stdout}")
+        return False
+    print(f"  NES stop-query response for {query_id}: {rest.stdout}")
+    return True
+
 
 async def _run_nes_repetition(
     *,
@@ -2853,15 +2973,30 @@ async def _run_nes_repetition(
     print(f"  Submitting NES query '{exp.query}'...")
     result = await _run(snk_conn, curl_cmd)
     print(f"  NES response: {result}")
+    try:
+        query_id = _json.loads(result).get("queryId")
+    except _json.JSONDecodeError:
+        query_id = None
+    if query_id is not None:
+        print(f"  Waiting for query {query_id} to leave placement (REGISTERED/OPTIMIZING)...")
+        await _wait_nes_query_running(snk_conn, query_id)
+    else:
+        print("  Could not parse queryId from NES response; skipping placement check.")
 
     print(f"  Waiting for repetition to finish ('{DONE_SIGNAL}')...")
     await _wait_sink_done(snk_conn, sink_name, since=rep_start)
+
+    if query_id is not None:
+        print(f"  Stopping NES query {query_id} to release its topology slots...")
+        await _stop_nes_query(snk_conn, query_id)
+
     print(f"  Repetition {rep} complete.")
 
 
 async def _run_nes_experiment(
     exp: ExperimentSpec,
     topology_file: str,
+    graph: nx.Graph,
     src: NodeInfo,
     src_conn: asyncssh.SSHClientConnection,
     src_home: str,
@@ -2890,6 +3025,12 @@ async def _run_nes_experiment(
         if exp.bid_src_extra_arg is not None
         else per_query.get("bid_src_extra_arg", "")
     )
+    # experiments.*.yml value, else query_config.yml (same as bid_src_extra_arg).
+    restart_after_stop = (
+        exp.nes_restart_after_stop
+        if exp.nes_restart_after_stop is not None
+        else bool(per_query.get("nes_restart_after_stop", False))
+    )
     query_str = _rewrite_nes_query_sink_host(
         query_path.read_text().strip(),
         snk.address,
@@ -2897,17 +3038,28 @@ async def _run_nes_experiment(
 
     # Build configs (nes_coordinator_num_slots: coordinator, nes_num_slots: workers).
     coordinator_cfg = _nes_coordinator_config(
-        snk.address, latency, num_slots=exp.nes_coordinator_num_slots
+        snk.address, latency, num_slots=exp.nes_coordinator_num_slots,
+        instance_type=snk.instance_type,
     )
-    # Workers: first compute node gets physicalSources pointing to src
+    # Workers: the worker adjacent to src in the topology graph gets
+    # physicalSources pointing to src.
+    source_neighbor_ids = set(graph.neighbors(src.id)) if src.id in graph else set()
+    source_worker = next(
+        (wn for wn in worker_nodes if wn.id in source_neighbor_ids), None
+    )
+    if source_worker is None:
+        # no worker is adjacent to src: use the first worker
+        source_worker = worker_nodes[0] if worker_nodes else None
+
     worker_cfgs: dict[str, str] = {}
-    for idx, wn in enumerate(worker_nodes):
-        source_host = src.address if idx == 0 else None
+    for wn in worker_nodes:
+        source_host = src.address if wn is source_worker else None
         worker_cfgs[wn.id] = _nes_worker_config(
             worker_host=wn.address,
             coordinator_host=snk.address,
             source_host=source_host,
             num_slots=exp.nes_num_slots,
+            instance_type=wn.instance_type,
         )
 
     exp_id    = f"{exp.name}-{int(time.time())}"
@@ -3017,14 +3169,61 @@ async def _run_nes_experiment(
         await _assert_running(snk_conn, sink_name)
 
         # Start NES coordinator on snk
-        print("  Starting NES coordinator...")
-        await _run(snk_conn, " ".join([
-            "docker run --privileged -d --init --network=host",
-            f"--name {nes_name}",
-            f"-v {snk_home}/nes-conf/coordinator.yaml:/config.yaml",
-            NES_COORDINATOR_IMAGE,
-        ]))
-        await _assert_running(snk_conn, nes_name)
+        async def _start_nes_coordinator() -> None:
+            print("  Starting NES coordinator...")
+            await _run(snk_conn, " ".join([
+                "docker run --privileged -d --init --network=host",
+                f"--name {nes_name}",
+                f"-v {snk_home}/nes-conf/coordinator.yaml:/config.yaml",
+                NES_COORDINATOR_IMAGE,
+            ]))
+            await _assert_running(snk_conn, nes_name)
+
+        # Start NES workers, wait for them to register, reconcile the topology.
+        # Separate from _start_nes_coordinator: initial startup waits for the sources in between.
+        expected_nes_nodes = len(worker_nodes) + 1  # +1 for coordinator-local worker
+
+        async def _start_nes_worker(wn: NodeInfo) -> None:
+            wh = worker_homes[wn.id]
+            await _run(worker_conns[wn.id], " ".join(filter(None, [
+                "docker run --privileged -d --init --network=host",
+                f"--name {wn_names[wn.id]}",
+                _cpus_flag(wn),
+                _worker_memory_flag(wn),
+                f"-v {wh}/nes-conf/worker.yaml:/config.yaml",
+                NES_WORKER_IMAGE,
+            ])))
+            await _assert_running(worker_conns[wn.id], wn_names[wn.id])
+
+        async def _start_nes_workers_and_wait_ready() -> None:
+            print(f"  Starting {len(worker_nodes)} NES worker(s)...")
+            await asyncio.gather(*(_start_nes_worker(wn) for wn in worker_nodes))
+
+            print(
+                "  Waiting for NES topology to report "
+                f"{expected_nes_nodes} worker node(s) (includes coordinator worker)..."
+            )
+            rest_payload = await _wait_nes_topology_workers_ready(
+                snk_conn=snk_conn,
+                nes_name=nes_name,
+                expected_count=expected_nes_nodes,
+            )
+            print("  NES cluster is ready.")
+            print("  Reconciling NES worker topology...")
+            await _reconcile_nes_worker_topology(
+                snk_conn=snk_conn,
+                topology_file=topology_file,
+                snk=snk,
+                worker_nodes=worker_nodes,
+                rest_payload=rest_payload,
+            )
+
+        async def _stop_nes_cluster() -> None:
+            await _stop_containers(snk_conn, [nes_name])
+            for wn in worker_nodes:
+                await _stop_containers(worker_conns[wn.id], [wn_names[wn.id]])
+
+        await _start_nes_coordinator()
 
         # Wait for sources to finish loading data
         print(f"  Waiting for TCP sources to report ready ('{READY_SIGNAL}')...")
@@ -3038,38 +3237,7 @@ async def _run_nes_experiment(
         )
         print("  Sources are ready.")
 
-        # Start NES workers on compute nodes
-        print(f"  Starting {len(worker_nodes)} NES worker(s)...")
-        async def _start_nes_worker(wn: NodeInfo) -> None:
-            wh = worker_homes[wn.id]
-            await _run(worker_conns[wn.id], " ".join(filter(None, [
-                "docker run --privileged -d --init --network=host",
-                f"--name {wn_names[wn.id]}",
-                _cpus_flag(wn),
-                f"-v {wh}/nes-conf/worker.yaml:/config.yaml",
-                NES_WORKER_IMAGE,
-            ])))
-            await _assert_running(worker_conns[wn.id], wn_names[wn.id])
-        await asyncio.gather(*(_start_nes_worker(wn) for wn in worker_nodes))
-
-        expected_nes_nodes = len(worker_nodes) + 1  # +1 for coordinator-local worker
-        print(
-            "  Waiting for NES topology to report "
-            f"{expected_nes_nodes} worker node(s) (includes coordinator worker)..."
-        )
-        rest_payload = await _wait_nes_topology_workers_ready(
-            snk_conn=snk_conn,
-            nes_name=nes_name,
-            expected_count=expected_nes_nodes,
-        )
-        print("  NES cluster is ready.")
-        print("  Reconciling NES worker topology...")
-        await _reconcile_nes_worker_topology(
-            snk_conn=snk_conn,
-            topology_file=topology_file,
-            worker_nodes=worker_nodes,
-            rest_payload=rest_payload,
-        )
+        await _start_nes_workers_and_wait_ready()
 
         for rep in range(1, exp.repetitions + 1):
             await _run_nes_repetition(
@@ -3082,6 +3250,14 @@ async def _run_nes_experiment(
                 sink_name=sink_name,
                 query_str=query_str,
             )
+            if restart_after_stop and rep < exp.repetitions:
+                print(
+                    "  nes_restart_after_stop is set - restarting NES coordinator "
+                    f"and workers before repetition {rep + 1}..."
+                )
+                await _stop_nes_cluster()
+                await _start_nes_coordinator()
+                await _start_nes_workers_and_wait_ready()
     finally:
         print("  Stopping containers...")
         await _graceful_stop_tcp(src_conn, [bid_name, auc_name, person_name])
@@ -3212,6 +3388,7 @@ async def run_experiments(
                 await _run_nes_experiment(
                     exp=exp,
                     topology_file=topology_file,
+                    graph=graph,
                     src=src,
                     src_conn=src_conn,
                     src_home=src_home,
