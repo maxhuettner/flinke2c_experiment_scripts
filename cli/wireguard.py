@@ -80,16 +80,11 @@ def _compute_all_nexthops(
     participants: list[str],
     routing_graph: Optional[nx.Graph] = None,
 ) -> dict[str, dict[str, list[str]]]:
-    """Return {source: {destination: [nexthop, ...]}} with all ECMP next-hops.
+    """Return {source: {destination: [nexthop, ...]}}, all equal-cost next-hops (for ECMP).
 
-    Uses nx.all_shortest_paths so that destinations with multiple equal-cost
-    paths contribute multiple next-hops, enabling kernel ECMP routes.
-
-    If *routing_graph* is provided it is used for path finding (so cloud-only
-    nodes reachable via VPC appear as destinations), while *graph* is still
-    used to determine which neighbours have direct WireGuard interfaces.  The
-    first hop of every path is restricted to direct WireGuard neighbours so
-    that AllowedIPs only references interfaces that actually exist.
+    *routing_graph*, if given, is used for path-finding (so cloud-only nodes
+    reachable via VPC appear as destinations); *graph* still determines valid
+    first hops, restricted to direct WireGuard neighbours.
     """
     sub = graph.subgraph(participants)
     rg = routing_graph if routing_graph is not None else sub
@@ -141,8 +136,7 @@ def build_wireguard_config(
     for src in participants:
         routes = next_hop_tables.get(src, {})
 
-        # Group every reachable destination by its next-hop peer.
-        # AllowedIPs for peer X = WireGuard address of every D where next_hop == X.
+        # AllowedIPs for peer X = address of every destination routed via X.
         allowed_by_peer: dict[str, list[str]] = {}
         for dest, next_hop in routes.items():
             wg_ip = address_map[dest].split("/")[0]
@@ -179,12 +173,8 @@ def _build_route_map(
     graph: nx.Graph,
     route_address_map: Optional[dict[str, str]],
 ) -> dict[str, str]:
-    """Build IP map for *nodes*, using *route_address_map* when provided.
-
-    *nodes* may include cloud-only nodes (e.g. a sink with no WireGuard
-    interfaces) so their addresses appear in AllowedIPs for on-prem peers
-    that can reach them transitively via VPC through a cloud neighbour.
-    """
+    """Build IP map for *nodes* (may include WG-less cloud nodes, e.g. a sink,
+    so their addresses can still appear in AllowedIPs via a cloud gateway)."""
     if route_address_map is None:
         return {nid: f"{graph.nodes[nid]['data'].address}/32" for nid in nodes if nid in graph}
     return {
@@ -214,10 +204,8 @@ def _peer_endpoint(
     host_public_ips: dict[str, str],
     on_prem_nodes: Optional[set[str]],
 ) -> Optional[str]:
-    """Return the WireGuard endpoint for *nbr* as seen from *src*, or None.
-
-    None for cloud -> on-prem (on-prem is behind NAT and initiates).
-    """
+    """Return the WireGuard endpoint for *nbr* as seen from *src*, or None for
+    cloud->on-prem (on-prem sits behind NAT; cloud learns it from the handshake)."""
     src_is_cloud = on_prem_nodes is None or src not in on_prem_nodes
     nbr_is_on_prem = on_prem_nodes is not None and nbr in on_prem_nodes
     if src_is_cloud and nbr_is_on_prem:
@@ -232,11 +220,8 @@ def _peer_allowed_ips(
     route_map: dict[str, str],
     nbr_iface_ip: Optional[str] = None,
 ) -> list[str]:
-    """AllowedIPs: neighbor's own IPs + every destination where nbr is a nexthop.
-
-    *nbr_iface_ip* is the neighbor's WG interface address, which can differ
-    from its routing address on cloud nodes.
-    """
+    """AllowedIPs: neighbor's own IPs (route + interface address, which can
+    differ on cloud nodes) plus every destination routed through it."""
     allowed: set[str] = {nbr_route_ip}
     if nbr_iface_ip and nbr_iface_ip != nbr_route_ip:
         allowed.add(nbr_iface_ip)
@@ -290,14 +275,16 @@ def build_wireguard_ecmp_config(
     on_prem_nodes: Optional[set[str]] = None,
     routing_graph: Optional[nx.Graph] = None,
 ) -> dict[str, dict]:
-    """Return per-node ECMP WireGuard config with one ``wg_{neighbor}`` interface per direct neighbor.
+    """Return per-node ECMP WireGuard config: one ``wg_{neighbor}`` interface per
+    direct graph-neighbor, each with a ``wireguard_interfaces`` entry and a
+    ``wireguard_ecmp_routes`` list of ``ip route replace ... nexthop ...``
+    commands for destinations with more than one equal-cost next-hop.
 
-    Each node gets ``wireguard_interfaces`` and ``wireguard_ecmp_routes``
-    (multi-nexthop routes for destinations with several equal-cost next-hops).
-    *routing_graph* (optional) adds cloud-only edges so WG-less nodes such as
-    the sink still appear in AllowedIPs.
-    Ports are assigned per undirected edge sorted by (min(u,v), max(u,v)), so
-    both ends agree; each edge endpoint gets a keypair from ``edge_{min}_{max}_{node}``.
+    *routing_graph*, if given (e.g. the full topology including cloud-only
+    edges), extends nexthop computation so WG-less nodes like a sink still
+    appear in AllowedIPs via a cloud gateway. Ports are assigned per edge,
+    stable-sorted by (min(u,v), max(u,v)) so both ends agree; each edge
+    endpoint gets its own keypair from ``edge_{min}_{max}_{node}``.
     """
     participants = sorted(
         nid for nid in (node_ids or list(graph.nodes()))
@@ -305,8 +292,7 @@ def build_wireguard_ecmp_config(
     )
     sub = graph.subgraph(participants)
 
-    # route_map covers WG participants *and* any routing-graph-only nodes so
-    # that cloud-only destinations (e.g. snk) appear in AllowedIPs.
+    # Also covers routing-graph-only nodes so e.g. snk appears in AllowedIPs.
     rg = routing_graph if routing_graph is not None else graph
     routing_nodes = sorted(set(participants) | set(rg.nodes()))
     route_map = _build_route_map(routing_nodes, rg, route_address_map)

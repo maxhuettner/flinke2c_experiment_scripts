@@ -60,8 +60,8 @@ def load_topology(path: str) -> nx.Graph:
         }
         location = nd.get("location", "cloud")
         is_on_prem = str(location).strip().lower().replace("_", "-") in ("onprem", "on-prem")
-        # On-prem nodes are real hardware: no t3.micro default, so the
-        # on-prem fallback memory size is used (see AWS_INSTANCE_MEMORY_MB).
+        # Real hardware, not an AWS instance -- don't size it as a 1GiB cloud
+        # default (see AWS_INSTANCE_MEMORY_MB).
         default_instance_type = "on-prem" if is_on_prem else "t3.micro"
         node = TopoNode(
             id=nd["id"],
@@ -90,11 +90,7 @@ def load_topology(path: str) -> nx.Graph:
 
 
 def _add_implicit_all_to_all_edges(graph: nx.Graph) -> None:
-    """Expand same-location ``network_type=all-to-all`` groups into edges.
-
-    This keeps the JSON concise for flat cloud regions while still giving the
-    routing and provisioning code an explicit graph to work with.
-    """
+    """Expand same-location ``network_type=all-to-all`` groups into edges."""
     groups: dict[str, list[str]] = {}
 
     for node_id in graph.nodes():

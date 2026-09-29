@@ -151,8 +151,8 @@ NES_BUFFER_SIZE_BYTES = 262144
 
 
 def _flink_process_memory_mb(instance_type: str, fraction: float, fallback_mb: int) -> int:
-    """Flink process memory (MiB) as a fraction of total RAM; fallback_mb for
-    unknown instance types."""
+    """Flink process memory (MiB): a fraction of total RAM, rest left for the
+    OS/Docker. Falls back to fallback_mb for an unlisted instance type."""
     total = AWS_INSTANCE_MEMORY_MB.get(instance_type)
     if total is None:
         return fallback_mb
@@ -715,11 +715,7 @@ async def _graceful_stop_tcp(
     names: list[str],
     timeout: int = 5,
 ) -> None:
-    """Send 'q' to each TCP streaming container's stdin, then force-remove.
-
-    All containers receive the quit signal in parallel.  After *timeout*
-    seconds any that have not exited on their own are force-removed.
-    """
+    """Send 'q' to each container's stdin in parallel, force-remove after *timeout*."""
     if not names:
         return
     cmds = " & ".join(
@@ -740,16 +736,10 @@ async def _poll_for_pattern(
     label: str = "",
     since: Optional[int] = None,
 ) -> None:
-    """Poll 'docker logs <container>' until *pattern* appears.
-
-    Prints new lines as they appear. Raises TimeoutError if the pattern
-    is not seen within *timeout* seconds.
-
-    *since* is an optional Unix timestamp; when set only logs produced
-    after that time are considered (useful for persistent containers).
-
-    Monitored containers must not use --rm (Docker drops their logs on exit).
-    """
+    """Poll 'docker logs <container>' until *pattern* appears, streaming new
+    lines; raises TimeoutError after *timeout* seconds. *since* (Unix
+    timestamp), if set, ignores earlier logs. Containers must not use --rm,
+    or Docker drops the log buffer on exit before it can be read."""
     since_flag = f"--since {since} " if since is not None else ""
     deadline = time.monotonic() + timeout
     shown: set[str] = set()
@@ -760,7 +750,6 @@ async def _poll_for_pattern(
         )
         output = result.stdout or ""
 
-        # Stream new lines to stdout
         for line in output.splitlines():
             if line and line not in shown:
                 shown.add(line)
@@ -863,10 +852,9 @@ async def _wait_sink_done(
     since: int,
     timeout: float = DONE_TIMEOUT,
 ) -> None:
-    """Wait for the sink to signal end-of-repetition (sources stay up across reps).
-
-    *since* is a Unix timestamp; earlier log lines are ignored.
-    """
+    """Wait for the sink to signal end-of-repetition (the reliable signal,
+    since source containers stay up across reps). *since* is a Unix
+    timestamp filtering out signals from earlier repetitions."""
     await _poll_for_pattern(
         snk_conn,
         sink_name,
@@ -2143,10 +2131,8 @@ async def _run_flink_repetition(
     topology_name: str,
 ) -> None:
     """Submit the SQL query and wait for sink completion and Flink job finish.
-
-    All containers (sources, sink, Flink cluster) are already running and
-    stay up for the entire experiment; only the sql-client is started here.
-    """
+    Other containers are already running for the whole experiment; only the
+    sql-client is started here."""
     rep_start = int(time.time())
     print(f"\n--- Repetition {rep}/{total_reps} ---")
     sql_name = f"flink-sql-{exp.name}-r{rep}-{rep_start}"
