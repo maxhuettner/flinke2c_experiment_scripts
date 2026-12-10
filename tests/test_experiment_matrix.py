@@ -81,6 +81,22 @@ class DeployedTopologyTests(unittest.TestCase):
         with self.assertRaises(click.ClickException):
             sim._resolve_topology(None)
         self.assertEqual(sim._resolve_topology("x.json"), "x.json")
+        with self.assertRaises(click.ClickException):
+            sim._destroy_topology(None)
+        self.assertEqual(sim._destroy_topology("x.json"), "x.json")
+
+    def test_destroy_uses_the_deployed_topology(self):
+        source = self.tmp / "e2c.json"
+        source.write_text((TOPOS / "edge-to-cloud-split.json").read_text())
+        sim._record_deployed_topology(str(source))
+        self.assertEqual(sim._destroy_topology(None), str(source))
+        with self.assertRaises(click.ClickException):
+            sim._destroy_topology(str(TOPOS / "wan.json"))
+        # The source file changed or is gone: fall back to the copy 'sim setup' recorded.
+        source.unlink()
+        self.assertEqual(sim._destroy_topology(None), str(sim.DEPLOYED_TOPOLOGY))
+        self.assertEqual(len(sim.load_topology(sim._destroy_topology(None)).nodes),
+                         len(sim.load_topology(str(TOPOS / "edge-to-cloud-split.json")).nodes))
 
 
 if __name__ == "__main__":

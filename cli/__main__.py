@@ -3,7 +3,7 @@
 Usage (after `pip install -e .`):
 
     sim setup      -f config/topologies/1.json
-    sim destroy    -f config/topologies/1.json
+    sim destroy    [-f config/topologies/1.json]
     sim run        -f config/topologies/1.json -c "uname -a"
     sim run        -f config/topologies/1.json -c "ping -c3 10.10.10.3" -n a -n b
     sim experiment [-f config/topologies/edge-to-cloud.json] \\
@@ -284,6 +284,29 @@ def _resolve_topology(topology_file: Optional[str]) -> str:
     return topology_file
 
 
+def _destroy_topology(topology_file: Optional[str]) -> str:
+    """-f if given (it must fit the deployment, if one is recorded), else the topology `sim setup` deployed: the file it was
+    deployed from if that still fits, otherwise the copy `sim setup` recorded."""
+    if not DEPLOYED_TOPOLOGY.exists():
+        if topology_file is None:
+            raise click.ClickException(f"No -f given and no deployed topology recorded ({DEPLOYED_TOPOLOGY}): pass -f.")
+        return topology_file
+    deployed_from = json.loads(DEPLOYED_TOPOLOGY.read_text()).get("deployed_from", "")
+    if topology_file is not None:
+        problems = _deployment_mismatches(topology_file)
+        if problems:
+            raise click.ClickException(
+                f"{topology_file} does not fit the deployed topology {deployed_from}:\n  " + "\n  ".join(problems)
+                + "\nOmit -f to destroy the deployed topology."
+            )
+        return topology_file
+    if deployed_from and Path(deployed_from).exists() and not _deployment_mismatches(deployed_from):
+        print(f"Topology: {deployed_from} (deployed by 'sim setup')")
+        return deployed_from
+    print(f"Topology: {DEPLOYED_TOPOLOGY} (the copy 'sim setup' recorded; {deployed_from or 'its source'} changed or is gone)")
+    return str(DEPLOYED_TOPOLOGY)
+
+
 # CLI
 
 @click.group()
@@ -404,9 +427,11 @@ def gen_inventory(topology_file: str) -> None:
 
 
 @main.command()
-@click.option("-f", "--topology-file", required=True, help="Path to topology JSON")
-def destroy(topology_file: str) -> None:
+@click.option("-f", "--topology-file", default=None,
+              help="Path to topology JSON (default: the topology the last 'sim setup' deployed)")
+def destroy(topology_file: Optional[str]) -> None:
     """Remove on-prem WireGuard state and tear down cloud infrastructure."""
+    topology_file = _destroy_topology(topology_file)
     graph = load_topology(topology_file)
     default_region = os.environ.get("AWS_REGION", "eu-central-1")
     tfvars_by_region = _prepare_tfvars_by_region(topology_file)
@@ -438,14 +463,18 @@ def destroy(topology_file: str) -> None:
     print(f"  wrote {ANSIBLE_INVENTORY}")
 
     _run(["ansible-playbook", "playbooks/wireguard-cleanup.yml"], cwd=ANSIBLE_DIR)
+
+    if not _has_cloud_instances(tfvars_by_region):
+        print("  no cloud nodes in topology; skipping Terraform destroy")
+    else:
+        _terraform_destroy(tfvars_by_region)
+    # Only now: if a step above fails, a rerun of 'sim destroy' still finds the deployed topology.
     if DEPLOYED_TOPOLOGY.exists():
         DEPLOYED_TOPOLOGY.unlink()
         print(f"  removed {DEPLOYED_TOPOLOGY}")
 
-    if not _has_cloud_instances(tfvars_by_region):
-        print("  no cloud nodes in topology; skipping Terraform destroy")
-        return
 
+def _terraform_destroy(tfvars_by_region: dict[str, dict]) -> None:
     region_count = len(tfvars_by_region)
     for region in sorted(tfvars_by_region):
         workdir = _existing_terraform_workdir(region, region_count)
