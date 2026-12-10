@@ -1,0 +1,87 @@
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import click
+import yaml
+
+import cli.__main__ as sim
+from cli.experiment import load_experiments, placement_label, select_experiments, topology_short_name
+
+ROOT = Path(__file__).resolve().parents[1]
+TOPOS = ROOT / "config/topologies"
+OSS = ROOT / "exp_management/experiments.oss.yml"
+
+
+class MatrixTests(unittest.TestCase):
+    def test_matrix_expands_queries_times_variants(self):
+        exps = load_experiments(str(OSS), suffix="wans")
+        self.assertEqual(len(exps), 5 * 6)
+        e = next(e for e in exps if e.name == "flinke2c_td_q3n_wans")
+        reps = yaml.safe_load(OSS.read_text())["repetitions"]
+        self.assertEqual((e.system, e.query, e.placement_method, e.repetitions), ("flink", "q3n", "TOP_DOWN", reps))
+        self.assertEqual(e.graphml_file, "")  # flinke2c uses <topology stem>.graphml
+
+    def test_variant_query_restrictions_and_legacy_list(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as f:
+            f.write(
+                "repetitions: 2\nqueries: [q1, q5]\n"
+                "systems:\n  flink: {system: flink}\n  nes_oss: {system: nes_oss, skip_queries: [q5]}\n"
+                "experiments:\n  - {name: extra, system: flink, query: q2, repetitions: 7}\n"
+            )
+        exps = {e.name: e for e in load_experiments(f.name, suffix="x")}
+        self.assertEqual(set(exps), {"flink_q1_x", "flink_q5_x", "nes_oss_q1_x", "extra"})
+        self.assertEqual((exps["flink_q1_x"].repetitions, exps["extra"].repetitions), (2, 7))
+
+    def test_unknown_setting_is_rejected(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as f:
+            f.write("queries: [q1]\nsystems:\n  flink: {system: flink, placment_method: TOP_DOWN}\n")
+        with self.assertRaises(KeyError):
+            load_experiments(f.name)
+
+    def test_filters(self):
+        exps = load_experiments(str(OSS), suffix="e2c")
+        names = lambda **kw: sorted(e.name for e in select_experiments(exps, **kw))
+        self.assertEqual(names(queries=("q3n",), systems=("flinke2c",), placements=("td",)), ["flinke2c_td_q3n_e2c"])
+        self.assertEqual(names(queries=("q1",), placements=("ILP",)), ["nes_oss_q1_e2c"])
+        self.assertEqual(names(queries=("q1",), placements=("default",)), ["flink_q1_e2c", "nes_oss_q1_e2c"])
+        self.assertEqual(len(names(systems=("flink",))), 15)          # engine: flink + flinke2c
+        self.assertEqual(len(names(systems=("bfs",), queries=("q8",))), 4)
+        self.assertEqual(names(names=("nes_oss_bu_q4n_*",)), ["nes_oss_bu_q4n_e2c"])
+        self.assertEqual(placement_label(next(e for e in exps if e.name == "flink_q1_e2c")), "DEFAULT")
+
+    def test_short_names(self):
+        self.assertEqual(topology_short_name(str(TOPOS / "wan-split.json")), "wan")
+        self.assertEqual(topology_short_name(str(TOPOS / "edge-heavy.json")), "eh")
+        self.assertEqual(topology_short_name(str(TOPOS / "1.json")), "1")
+
+
+class DeployedTopologyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.patch = mock.patch.object(sim, "DEPLOYED_TOPOLOGY", self.tmp / "deployed-topology.json")
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+
+    def test_unsplit_runs_on_split_deployment_but_not_vice_versa(self):
+        sim._record_deployed_topology(str(TOPOS / "wan-split.json"))
+        self.assertEqual(sim._resolve_topology(None), str(TOPOS / "wan-split.json"))
+        self.assertEqual(sim._resolve_topology(str(TOPOS / "wan.json")), str(TOPOS / "wan.json"))
+        with self.assertRaises(click.ClickException):
+            sim._resolve_topology(str(TOPOS / "edge-to-cloud.json"))
+        sim._record_deployed_topology(str(TOPOS / "wan.json"))
+        problems = sim._deployment_mismatches(str(TOPOS / "wan-split.json"))
+        self.assertEqual(problems, ["link src - N4 is not deployed"])
+
+    def test_without_record(self):
+        with self.assertRaises(click.ClickException):
+            sim._resolve_topology(None)
+        self.assertEqual(sim._resolve_topology("x.json"), "x.json")
+
+
+if __name__ == "__main__":
+    unittest.main()

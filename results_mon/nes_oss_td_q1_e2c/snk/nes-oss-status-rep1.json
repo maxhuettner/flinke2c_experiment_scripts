@@ -1,0 +1,66 @@
+[
+  {
+    "dropped": false,
+    "error": null,
+    "fragments": [
+      {
+        "current_state": "Running",
+        "desired_state": "Completed",
+        "error": null,
+        "host_addr": "10.10.0.11:18080",
+        "id": 1,
+        "last_observed_at": "2026-12-09T18:22:03.328912307Z",
+        "num_operators": 1,
+        "query_id": 1,
+        "start_timestamp": "2026-12-09T18:21:58.362Z",
+        "stop_timestamp": null,
+        "worker_state": "Active"
+      },
+      {
+        "current_state": "Running",
+        "desired_state": "Completed",
+        "error": null,
+        "host_addr": "10.10.0.12:18080",
+        "id": 2,
+        "last_observed_at": "2026-12-09T18:22:03.330197396Z",
+        "num_operators": 1,
+        "query_id": 1,
+        "start_timestamp": "2026-12-09T18:21:58.374Z",
+        "stop_timestamp": null,
+        "worker_state": "Active"
+      },
+      {
+        "current_state": "Running",
+        "desired_state": "Completed",
+        "error": null,
+        "host_addr": "10.10.0.13:18080",
+        "id": 3,
+        "last_observed_at": "2026-12-09T18:22:03.334479404Z",
+        "num_operators": 0,
+        "query_id": 1,
+        "start_timestamp": "2026-12-09T18:21:58.329Z",
+        "stop_timestamp": null,
+        "worker_state": "Active"
+      },
+      {
+        "current_state": "Running",
+        "desired_state": "Completed",
+        "error": null,
+        "host_addr": "10.10.0.15:18080",
+        "id": 4,
+        "last_observed_at": "2026-12-09T18:22:03.338194211Z",
+        "num_operators": 0,
+        "query_id": 1,
+        "start_timestamp": "2026-12-09T18:21:58.652Z",
+        "stop_timestamp": null,
+        "worker_state": "Active"
+      }
+    ],
+    "id": 1,
+    "name": "89A6507E-07FE-4044-ABDD-6C0D7703F1C9",
+    "sql": "SELECT auction, bidder, 0.908 * price AS price, dateTime, extra, latency_ts FROM bids INTO nexmark_q1\n",
+    "start_timestamp": "2026-12-09T18:21:58.329Z",
+    "state": "Running",
+    "stop_timestamp": null
+  }
+]

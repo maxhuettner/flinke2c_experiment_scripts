@@ -1,0 +1,25 @@
+# NES (system: nes_oss) version of ../flink/q4n.sql
+# NES's AVG returns FLOAT64; the FE2C sink writes it as int64 (truncated), like Flink's BIGINT AVG.
+# The sink is placed on the NES worker next to the sink node and writes to the sink node's Rust TCP sink (port 9000);
+# cli/experiment.py fills in host, socket_host and socket_port.
+
+query: |
+  SELECT category AS id, AVG(final) AS final, MAX(q_latency) AS latency_ts
+  FROM (SELECT id, category, MAX(price) AS final, MAX(Conditional(b_latency >= a_latency, b_latency, a_latency)) AS q_latency, start, end
+        FROM (SELECT * FROM (SELECT auction, price, dateTime AS b_time, latency_ts AS b_latency FROM bids)
+              INNER JOIN (SELECT id, category, dateTime AS a_time, expires, latency_ts AS a_latency FROM auctions)
+              ON auction = id
+              WINDOW TUMBLING(b_time, a_time, SIZE 24 HOURS))
+        WHERE b_time >= a_time AND b_time <= expires
+        GROUP BY id, category WINDOW TUMBLING(start, SIZE 24 HOURS))
+  GROUP BY category WINDOW TUMBLING(start, SIZE 24 HOURS)
+  INTO nexmark_q4
+
+sinks:
+  - name: nexmark_q4
+    type: TCP
+    schema:
+      - { name: id, type: INT64 }
+      - { name: final, type: FLOAT64 }
+      - { name: latency_ts, type: INT64 }
+    parser_config: { type: FE2C }

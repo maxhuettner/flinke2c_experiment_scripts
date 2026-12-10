@@ -35,6 +35,7 @@ Usage:
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 from contextlib import asynccontextmanager
 import json as _json
 import os
@@ -53,6 +54,7 @@ import asyncssh
 import networkx as nx
 import yaml
 
+from cli import nes_oss
 from cli.ssh import _expand
 from cli.topology import TopoNode, load_topology
 
@@ -119,9 +121,13 @@ class ExperimentSpec:
     source_schema: str = ""         # "" (full schema) or "nes" (NES field set)
     nes_num_slots: Optional[int] = None  # numberOfSlots for NES workers; None = unlimited
     nes_coordinator_num_slots: int = 1   # numberOfSlots for the NES coordinator's own worker role
-    flink_rocksdb: Optional[bool] = None  # state.backend: rocksdb (flink only); None = on
+    flink_rocksdb: Optional[bool] = None  # state.backend: rocksdb (flink only); None = off (in-memory hashmap state, like NES)
     nes_restart_after_stop: Optional[bool] = None  # nes only: restart coordinator+workers between
                                      # repetitions (stopped queries keep their slots)
+    nes_max_operators: Optional[int] = None  # nes_oss: operator cap per NES worker; None = query_config.yml
+    nes_worker_threads: Optional[int] = None  # nes_oss: worker threads per NES worker; None = query_config.yml, else num_task_slots
+    variant: str = ""               # matrix experiments: the key under `systems:` (e.g. flinke2c_td)
+    tags: tuple = ()                # matrix experiments: extra labels for --system filters
 
 
 @dataclass
@@ -181,38 +187,119 @@ class FlinkJobRetryableError(RuntimeError):
 
 # Loaders
 
-def load_experiments(path: str) -> list[ExperimentSpec]:
+_SPEC_KEYS = (
+    "system", "placement_method", "num_task_slots", "bid_src_extra_arg", "max_query_runtime", "graphml_file",
+    "source_schema", "nes_num_slots", "nes_coordinator_num_slots", "flink_rocksdb", "nes_restart_after_stop",
+    "nes_max_operators", "nes_worker_threads",
+)
+
+
+def _spec_from(entry: dict, raw: dict, name: str, query: str, variant: str = "", tags: tuple = ()) -> ExperimentSpec:
+    """One ExperimentSpec from an experiment entry; settings missing in the entry fall back to the file's top level."""
+    def get(key, default=None):
+        return entry.get(key, raw.get(key, default))
+    return ExperimentSpec(
+        name=name,
+        system=entry.get("system", "flink"),
+        query=query,
+        repetitions=int(get("repetitions", 1)),
+        placement_method=entry.get("placement_method", ""),
+        num_task_slots=get("num_task_slots"),
+        bid_src_extra_arg=get("bid_src_extra_arg"),
+        max_query_runtime=get("max_query_runtime"),
+        graphml_file=entry.get("graphml_file", ""),
+        source_schema=entry.get("source_schema", ""),
+        nes_num_slots=get("nes_num_slots"),
+        nes_coordinator_num_slots=int(get("nes_coordinator_num_slots", 1)),
+        flink_rocksdb=get("flink_rocksdb"),
+        nes_restart_after_stop=get("nes_restart_after_stop"),
+        nes_max_operators=get("nes_max_operators"),
+        nes_worker_threads=get("nes_worker_threads"),
+        variant=variant,
+        tags=tags,
+    )
+
+
+def load_experiments(path: str, suffix: str = "") -> list[ExperimentSpec]:
+    """Experiments of an experiments YAML. Two forms, which can be combined:
+
+    - Matrix: `queries: [...]` and `systems: {<variant>: {system: ..., placement_method: ..., tags: [...], ...}}`
+      run every query on every variant, named `<variant>_<query>_<suffix>` (suffix: the topology's short name, see
+      topology_short_name). A variant can restrict itself with `queries: [...]` or `skip_queries: [...]`.
+    - Explicit list: `experiments: [{name: ..., system: ..., query: ..., ...}]` (the older form).
+    Top-level settings (repetitions, num_task_slots, ...) apply to every experiment that does not set them itself."""
     with open(path) as f:
         raw = yaml.safe_load(f) or {}
-    global_repetitions = int(raw.get("repetitions", 1))
-    global_num_task_slots = raw.get("num_task_slots")
-    global_bid_src_extra_arg = raw.get("bid_src_extra_arg")
-    global_max_query_runtime = raw.get("max_query_runtime")
-    global_nes_num_slots = raw.get("nes_num_slots")
-    global_nes_coordinator_num_slots = raw.get("nes_coordinator_num_slots", 1)
-    global_flink_rocksdb = raw.get("flink_rocksdb")
-    global_nes_restart_after_stop = raw.get("nes_restart_after_stop")
-    return [
-        ExperimentSpec(
-            name=e["name"],
-            system=e.get("system", "flink"),
-            query=e["query"],
-            repetitions=int(e.get("repetitions", global_repetitions)),
-            placement_method=e.get("placement_method", ""),
-            num_task_slots=e.get("num_task_slots", global_num_task_slots),
-            bid_src_extra_arg=e.get("bid_src_extra_arg", global_bid_src_extra_arg),
-            max_query_runtime=e.get("max_query_runtime", global_max_query_runtime),
-            graphml_file=e.get("graphml_file", ""),
-            source_schema=e.get("source_schema", ""),
-            nes_num_slots=e.get("nes_num_slots", global_nes_num_slots),
-            nes_coordinator_num_slots=int(
-                e.get("nes_coordinator_num_slots", global_nes_coordinator_num_slots)
-            ),
-            flink_rocksdb=e.get("flink_rocksdb", global_flink_rocksdb),
-            nes_restart_after_stop=e.get("nes_restart_after_stop", global_nes_restart_after_stop),
-        )
-        for e in raw.get("experiments", [])
-    ]
+    specs: list[ExperimentSpec] = []
+    for query in raw.get("queries", []) or []:
+        for variant, entry in (raw.get("systems") or {}).items():
+            entry = entry or {}
+            unknown = set(entry) - set(_SPEC_KEYS) - {"repetitions", "tags", "queries", "skip_queries"}
+            if unknown:
+                raise KeyError(f"systems.{variant}: unknown setting(s) {sorted(unknown)}")
+            if "queries" in entry and query not in entry["queries"]:
+                continue
+            if query in (entry.get("skip_queries") or []):
+                continue
+            name = f"{variant}_{query}_{suffix}" if suffix else f"{variant}_{query}"
+            specs.append(_spec_from(entry, raw, name, query, variant, tuple(entry.get("tags") or ())))
+    for e in raw.get("experiments", []) or []:
+        specs.append(_spec_from(e, raw, e["name"], e["query"]))
+    names = [s.name for s in specs]
+    duplicates = sorted({n for n in names if names.count(n) > 1})
+    if duplicates:
+        raise KeyError(f"duplicate experiment names: {duplicates}")
+    return specs
+
+
+def placement_label(exp: ExperimentSpec) -> str:
+    """TOP_DOWN / BOTTOM_UP / CAPSYS / ... as configured; without placement_method: ILP for NES, else DEFAULT."""
+    if exp.placement_method.strip():
+        return exp.placement_method.strip().upper()
+    return "ILP" if exp.system.lower().startswith("nes") else "DEFAULT"
+
+
+_PLACEMENT_ALIASES = {"TD": "TOP_DOWN", "BU": "BOTTOM_UP", "NONE": "DEFAULT"}
+
+
+def select_experiments(
+    experiments: list[ExperimentSpec],
+    queries: tuple[str, ...] = (),
+    systems: tuple[str, ...] = (),
+    placements: tuple[str, ...] = (),
+    names: tuple[str, ...] = (),
+) -> list[ExperimentSpec]:
+    """Experiments that match every given filter kind (within one kind, any value matches).
+    queries: query names. systems: variant name, engine (flink, nes_oss, ...) or tag, globs allowed (e.g. 'flinke2c*').
+    placements: TOP_DOWN|TD, BOTTOM_UP|BU, ILP (NES default), DEFAULT (no placement_method: Flink default and NES ILP),
+    CAPSYS, ... names: globs on the experiment name."""
+    def norm_placement(p: str) -> str:
+        p = p.strip().upper().replace("-", "_")
+        return _PLACEMENT_ALIASES.get(p, p)
+    wanted_q = {q.lower() for q in queries}
+    wanted_p = {norm_placement(p) for p in placements}
+    selected = []
+    for exp in experiments:
+        if wanted_q and exp.query.lower() not in wanted_q:
+            continue
+        labels = {exp.variant, exp.system, *exp.tags} - {""}
+        if systems and not any(fnmatch.fnmatch(l.lower(), s.lower()) for s in systems for l in labels):
+            continue
+        if wanted_p:
+            label = placement_label(exp)
+            if label not in wanted_p and not ("DEFAULT" in wanted_p and not exp.placement_method.strip()):
+                continue
+        if names and not any(fnmatch.fnmatch(exp.name, n) for n in names):
+            continue
+        selected.append(exp)
+    return selected
+
+
+def topology_short_name(topology_file: str) -> str:
+    """Suffix of generated experiment names: the topology's `short_name` (e.g. e2c, wans), else its file stem."""
+    with open(topology_file) as f:
+        raw = _json.load(f)
+    return str(raw.get("short_name") or Path(topology_file).stem)
 
 
 def load_query_config() -> dict:
@@ -220,6 +307,18 @@ def load_query_config() -> dict:
         with open(QUERY_CONFIG_FILE) as f:
             return yaml.safe_load(f) or {}
     return {}
+
+
+def query_settings(qcfg: dict, query: str, topology_file: str) -> dict:
+    """query_config.yml settings of a query on a topology. `slots: n` (or per topology `slots: {<topology stem>: n}`)
+    sets both num_task_slots (Flink) and nes_max_operators (NES) to n, so both systems get the same capacity."""
+    per_query = dict(qcfg.get(query, {}))
+    slots = per_query.pop("slots", None)
+    if isinstance(slots, dict):
+        slots = slots.get(Path(topology_file).stem)
+    if slots is not None:
+        per_query["num_task_slots"] = per_query["nes_max_operators"] = int(slots)
+    return per_query
 
 
 def select_profile_experiments(experiments: list[ExperimentSpec]) -> list[ExperimentSpec]:
@@ -1557,7 +1656,7 @@ def _coordinator_config(
     placement_method: str = "",
     graphml_path: str = "",
     instance_type: str = "t3.micro",
-    use_rocksdb: bool = True,
+    use_rocksdb: bool = False,
 ) -> str:
     # JM shares its node with tcp-sink, so it gets half the instance memory.
     # fallback_mb is for on-prem nodes without an instance type.
@@ -1617,8 +1716,8 @@ def _coordinator_config(
         " --add-opens=java.base/java.util=ALL-UNNAMED",
         "",
     ]
-    # Checkpointing stays disabled. use_rocksdb keeps q4's 24h window state
-    # off-heap (on-heap state can hit GC/heartbeat timeouts).
+    # Checkpointing stays disabled. State is in memory (hashmap) by default, like NES's in-memory hash tables;
+    # flink_rocksdb: true moves it off-heap (the unwindowed q4's 24h window state hit GC/heartbeat timeouts on-heap).
     if use_rocksdb:
         lines += [
             "state:",
@@ -1628,6 +1727,19 @@ def _coordinator_config(
             "state.backend.rocksdb.localdir: /tmp",
             "",
         ]
+    else:
+        lines += [
+            "state:",
+            "  backend:",
+            "    type: hashmap",
+            "",
+        ]
+    lines += [
+        # Network buffers of NES's size (NES_BUFFER_SIZE_BYTES, 256 KiB) instead of Flink's 32 KiB: credit-based flow
+        # control keeps only a few buffers in flight per channel, which caps throughput on high-RTT (wan) links.
+        f"taskmanager.memory.segment-size: {NES_BUFFER_SIZE_BYTES // 1024}kb",
+        "",
+    ]
     lines += [
         "table:",
         "  exec:",
@@ -1646,6 +1758,7 @@ def _worker_config(
     tm_host: str,
     task_slots: int,
     instance_type: str = "t3.micro",
+    use_rocksdb: bool = False,
 ) -> str:
     tm_memory_mb = _worker_memory_mb(instance_type)
     lines = [
@@ -1686,6 +1799,11 @@ def _worker_config(
         "  memory:",
         "    process:",
         f"      size: {tm_memory_mb}m",
+        # Same network buffer size as NES (see _coordinator_config).
+        f"    segment-size: {NES_BUFFER_SIZE_BYTES // 1024}kb",
+        # Managed memory is only used by RocksDB; with in-memory state the heap holds the state instead.
+        f"    managed:",
+        f"      fraction: {0.4 if use_rocksdb else 0.1}",
         "",
         "parallelism:",
         "  default: 1",
@@ -2248,7 +2366,7 @@ async def _run_flink_experiment(
     latency: bool = True,
     skip_log_download_on_retryable_failure: bool = False,
 ) -> None:
-    per_query  = qcfg.get(exp.query, {})
+    per_query  = query_settings(qcfg, exp.query, topology_file)
     task_slots = (
         exp.num_task_slots
         if exp.num_task_slots is not None
@@ -2304,13 +2422,13 @@ async def _run_flink_experiment(
             print(f"  Generating graphml dynamically (no static file found: {static_path})")
 
     graphml_path    = f"/conf/{graphml_filename}" if graphml_filename else ""
-    use_rocksdb     = exp.flink_rocksdb if exp.flink_rocksdb is not None else True
+    use_rocksdb     = exp.flink_rocksdb if exp.flink_rocksdb is not None else False
     coordinator_cfg = _coordinator_config(
         snk.address, _flink_wire_placement_method(exp.placement_method),
         graphml_path, snk.instance_type, use_rocksdb
     )
     worker_cfgs     = {
-        wn.id: _worker_config(snk.address, wn.address, task_slots, wn.instance_type)
+        wn.id: _worker_config(snk.address, wn.address, task_slots, wn.instance_type, use_rocksdb)
         for wn in worker_nodes
     }
 
@@ -2577,7 +2695,7 @@ async def _run_flink_profile_query(
     capsys_python: str,
     latency: bool = True,
 ) -> None:
-    per_query = qcfg.get(exp.query, {})
+    per_query = query_settings(qcfg, exp.query, topology_file)
     task_slots = (
         exp.num_task_slots
         if exp.num_task_slots is not None
@@ -2620,12 +2738,12 @@ async def _run_flink_profile_query(
     graphml_filename: str = ""
 
     graphml_path = f"/conf/{graphml_filename}" if graphml_filename else ""
-    use_rocksdb = exp.flink_rocksdb if exp.flink_rocksdb is not None else True
+    use_rocksdb = exp.flink_rocksdb if exp.flink_rocksdb is not None else False
     coordinator_cfg = _coordinator_config(
         snk.address, profile_placement_method, graphml_path, snk.instance_type, use_rocksdb
     )
     worker_cfgs = {
-        wn.id: _worker_config(snk.address, wn.address, task_slots, wn.instance_type)
+        wn.id: _worker_config(snk.address, wn.address, task_slots, wn.instance_type, use_rocksdb)
         for wn in worker_nodes
     }
 
@@ -3321,6 +3439,297 @@ async def _run_nes_experiment(
         print(f"  Logs saved to {output_dir}")
 
 
+
+# OSS NebulaStream (system: nes_oss), see cli/nes_oss.py
+
+NES_OSS_WORKER_READY_TIMEOUT = 60  # seconds for a NES worker to answer gRPC health checks
+NES_OSS_STATUS_POLL_INTERVAL = 10  # seconds between NES query status checks while a repetition runs
+NES_OSS_SINK_GRACE_PERIOD = 60  # seconds the sink may take to finish after NES reports the query as ended
+
+
+async def _nes_oss_query_state(conn: asyncssh.SSHClientConnection, snk_home: str, query_id: str) -> Optional[str]:
+    output = await _run(conn, _nes_oss_cli_cmd(snk_home, f"status {query_id}"), check=False)
+    try:
+        queries = _json.loads(output)
+    except _json.JSONDecodeError:
+        return None
+    for query in queries if isinstance(queries, list) else []:
+        if str(query.get("id")) == str(query_id):
+            return query.get("state")
+    return None
+
+
+async def _wait_nes_oss_worker_ready(conn: asyncssh.SSHClientConnection, name: str) -> None:
+    deadline = time.monotonic() + NES_OSS_WORKER_READY_TIMEOUT
+    while time.monotonic() < deadline:
+        result = await conn.run(
+            f"docker exec {name} grpc_health_probe -addr=localhost:{nes_oss.NES_OSS_GRPC_PORT}", check=False
+        )
+        if result.exit_status == 0:
+            return
+        await asyncio.sleep(1)
+    logs = await conn.run(f"docker logs --tail 50 {name} 2>&1", check=False)
+    raise RuntimeError(f"NES worker '{name}' did not become ready:\n{logs.stdout}")
+
+
+def _nes_oss_cli_cmd(snk_home: str, command: str) -> str:
+    """nes-cli on the sink node. Its catalog lives in {snk_home}/nes-oss/state across the start/stop calls."""
+    return " ".join([
+        "docker run --rm --user 0 --network=host",
+        f"-v {snk_home}/nes-oss/state:/state -e XDG_STATE_HOME=/state",
+        f"-v {snk_home}/nes-oss/setup.yaml:/setup.yaml:ro",
+        nes_oss.NES_OSS_CLI_IMAGE,
+        f"-s /setup.yaml {command}",
+    ])
+
+
+async def _run_nes_oss_repetition(
+    *,
+    rep: int,
+    total_reps: int,
+    exp: ExperimentSpec,
+    snk_conn: asyncssh.SSHClientConnection,
+    snk_home: str,
+    sink_name: str,
+) -> None:
+    rep_start = int(time.time())
+    print(f"\n--- Repetition {rep}/{total_reps} ---")
+
+    print(f"  Submitting NES query '{exp.query}'...")
+    output = await _run(snk_conn, _nes_oss_cli_cmd(snk_home, "start"))
+    lines = [line.strip() for line in output.strip().splitlines() if line.strip()]
+    query_id = lines[-1] if lines else None
+    print(f"  NES query id: {query_id}")
+
+    print(f"  Waiting for repetition to finish ('{DONE_SIGNAL}')...")
+    sink_task = asyncio.create_task(_wait_sink_done(snk_conn, sink_name, since=rep_start))
+    try:
+        ended_at: Optional[float] = None
+        while not sink_task.done():
+            await asyncio.wait({sink_task}, timeout=NES_OSS_STATUS_POLL_INTERVAL)
+            if sink_task.done() or query_id is None:
+                continue
+            state = await _nes_oss_query_state(snk_conn, snk_home, query_id)
+            if state in ("Completed", "Stopped", "Failed") and ended_at is None:
+                ended_at = time.monotonic()
+            if ended_at is not None and time.monotonic() - ended_at > NES_OSS_SINK_GRACE_PERIOD:
+                # e.g. a worker rejected the query: NES reports it as ended, but the sink never sees data
+                raise RuntimeError(
+                    f"NES query {query_id} ended ({state}) but the sink did not report '{DONE_SIGNAL}' within "
+                    f"{NES_OSS_SINK_GRACE_PERIOD}s; see the NES worker logs"
+                )
+        await sink_task
+    finally:
+        if not sink_task.done():
+            sink_task.cancel()
+            await asyncio.gather(sink_task, return_exceptions=True)
+        status = await _run(snk_conn, _nes_oss_cli_cmd(snk_home, "status"), check=False)
+        await _upload_text(snk_conn, status, f"{snk_home}/logs/nes-oss-status-rep{rep}.json")
+        if query_id is not None:
+            # The query normally completes on its own when the sources close; stop it in case it did not.
+            await _run(snk_conn, _nes_oss_cli_cmd(snk_home, f"stop {query_id}"), check=False)
+    print(f"  Repetition {rep} complete.")
+
+
+async def _run_nes_oss_experiment(
+    exp: ExperimentSpec,
+    topology_file: str,
+    src: NodeInfo,
+    src_conn: asyncssh.SSHClientConnection,
+    src_home: str,
+    snk: NodeInfo,
+    snk_conn: asyncssh.SSHClientConnection,
+    snk_home: str,
+    worker_nodes: list[NodeInfo],
+    worker_conns: dict[str, asyncssh.SSHClientConnection],
+    worker_homes: dict[str, str],
+    output_dir: Path,
+    qcfg: dict,
+    start_with_rep: Optional[int] = None,
+    latency: bool = True,
+) -> None:
+    """One experiment on OSS NebulaStream: NES workers on the compute nodes (like Flink's taskmanagers), nes-cli on
+    the sink node, the same Rust sources/sink and queries as Flink (queries/nes_oss/<query>.yaml)."""
+    if exp.max_query_runtime is not None:
+        print("  Note: max_query_runtime is not supported for nes_oss and is ignored.")
+    per_query = query_settings(qcfg, exp.query, topology_file)
+    bid_extra = (
+        exp.bid_src_extra_arg
+        if exp.bid_src_extra_arg is not None
+        else per_query.get("bid_src_extra_arg", "")
+    )
+    task_slots = exp.num_task_slots if exp.num_task_slots is not None else per_query.get("num_task_slots", 1)
+    worker_threads = int(
+        exp.nes_worker_threads if exp.nes_worker_threads is not None
+        else per_query.get("nes_worker_threads", task_slots)
+    )
+    max_operators = nes_oss.resolve_max_operators(exp.nes_max_operators, per_query)
+
+    with open(topology_file) as f:
+        raw_topology = _json.load(f)
+    source_attachment = nes_oss.source_attachment(raw_topology.get("edges", []), src.id, [wn.id for wn in worker_nodes])
+    # Explicit edges plus the (ordered) edges of all-to-all groups, e.g. the us-east-1 nodes of the wan topology.
+    nes_edges = _load_explicit_topology_edges(topology_file)
+    nes_edges += [e for e in nes_oss.implicit_all_to_all_edges(raw_topology.get("nodes", [])) if e not in nes_edges]
+    setup_yaml = nes_oss.build_setup(
+        query=exp.query,
+        edges=nes_edges,
+        workers={wn.id: wn.address for wn in worker_nodes},
+        src=(src.id, src.address),
+        snk=(snk.id, snk.address),
+        max_operators=max_operators,
+        placement_method=exp.placement_method,
+        source_attachment=source_attachment,
+    )
+    if source_attachment:
+        print(f"  Source attachment: {', '.join(f'{s} -> {w}' for s, w in sorted(source_attachment.items()))}")
+    print(
+        f"  NES workers: {worker_threads} thread(s), max_operators {max_operators} per worker, "
+        f"placement {nes_oss.placement_strategy(exp.placement_method) or 'ILP (NES default)'}"
+    )
+
+    exp_id = f"{exp.name}-{int(time.time())}"
+    bid_name = f"tcp-bid-{exp_id}"
+    auc_name = f"tcp-auction-{exp_id}"
+    person_name = f"tcp-person-{exp_id}"
+    sink_name = f"tcp-sink-{exp_id}"
+    wn_names = {wn.id: f"nes-oss-worker-{wn.id}-{exp_id}" for wn in worker_nodes}
+    start_with_rep_arg = f"--start-with-rep {start_with_rep}" if start_with_rep is not None else ""
+    latency_arg = "--latency" if latency else ""
+    # Same source format as Flink: system flag only if the experiment sets source_schema.
+    system_flag = f"--system {exp.source_schema}" if exp.source_schema else ""
+
+    _kill_all = "docker ps -aq | xargs -r docker rm -f 2>/dev/null || true"
+    await asyncio.gather(
+        _run(src_conn, _kill_all, check=False),
+        _run(snk_conn, _kill_all, check=False),
+        *(_run(worker_conns[wn.id], _kill_all, check=False) for wn in worker_nodes),
+    )
+
+    print("  Clearing remote logs...")
+    await asyncio.gather(
+        _clear_remote_path(src_conn, f"{src_home}/logs/"),
+        _clear_remote_path(snk_conn, f"{snk_home}/logs/"),
+        *(_clear_remote_path(worker_conns[wn.id], f"{worker_homes[wn.id]}/logs/") for wn in worker_nodes),
+    )
+    await asyncio.gather(
+        _assert_remote_dir_empty(src_conn, f"{src_home}/logs/"),
+        _assert_remote_dir_empty(snk_conn, f"{snk_home}/logs/"),
+    )
+
+    try:
+        # One nes-cli catalog per experiment, kept across the repetitions: it numbers the queries, and the workers
+        # (started fresh below) reject a query id that they already ran ("query already registered").
+        await _clear_remote_path(snk_conn, f"{snk_home}/nes-oss")
+        await _ensure_remote_dir(snk_conn, f"{snk_home}/nes-oss/state")
+        await _run(snk_conn, f"mkdir -p {snk_home}/logs")
+        await _upload_text(snk_conn, setup_yaml, f"{snk_home}/nes-oss/setup.yaml")
+        await _upload_text(snk_conn, setup_yaml, f"{snk_home}/logs/nes-oss-setup.yaml")
+
+        for name, data_file, port, schema, extra in (
+            (bid_name, "bid_events.parquet", 10000, "bid", bid_extra),
+            (auc_name, "auction_events.parquet", 10001, "auction", ""),
+            (person_name, "person_events.parquet", 10002, "person", ""),
+        ):
+            print(f"  Starting {schema} source...")
+            await _run(src_conn, " ".join(filter(None, [
+                "docker run --privileged -d -i --init --network=host",
+                f"--name {name}",
+                f"-v {src_home}/logs/{schema}s:/opt/tcp/logs",
+                f"-v {src_home}/data:/data:ro",
+                TCP_IMAGE,
+                f"source /data/{data_file}",
+                f"--address 0.0.0.0:{port} {system_flag} --schema {schema} --exp-name {exp.name}",
+                start_with_rep_arg,
+                latency_arg,
+                extra,
+            ])))
+            await _assert_running(src_conn, name)
+
+        print("  Starting sink...")
+        await _run(snk_conn, " ".join(filter(None, [
+            "docker run --privileged -d -i --init --network=host",
+            f"--name {sink_name}",
+            f"-v {snk_home}/logs:/opt/tcp/logs",
+            TCP_IMAGE,
+            f"sink --exp-name {exp.name}",
+            start_with_rep_arg,
+            latency_arg,
+        ])))
+        await _assert_running(snk_conn, sink_name)
+
+        async def _start_worker(wn: NodeInfo) -> None:
+            total_memory_bytes = (
+                max(_worker_memory_mb(wn.instance_type) - NES_PROCESS_OVERHEAD_MB, NES_MIN_AVAILABLE_MB) * 1024 * 1024
+            )
+            # NES refuses more worker threads than the node has CPUs (e.g. c6g.large has 2), unlike Flink task slots.
+            node_cpus = int((await _run(worker_conns[wn.id], "nproc")).strip())
+            node_threads = min(worker_threads, node_cpus)
+            if node_threads < worker_threads:
+                print(f"  [{wn.id}] only {node_cpus} CPU(s): using {node_threads} NES worker thread(s) instead of {worker_threads}")
+            await _run(worker_conns[wn.id], " ".join(filter(None, [
+                "docker run --privileged -d --init --network=host",
+                f"--name {wn_names[wn.id]}",
+                _cpus_flag(wn),
+                _worker_memory_flag(wn),
+                nes_oss.NES_OSS_WORKER_IMAGE,
+                nes_oss.worker_args(wn.address, total_memory_bytes, node_threads),
+            ])))
+            await _assert_running(worker_conns[wn.id], wn_names[wn.id])
+            await _wait_nes_oss_worker_ready(worker_conns[wn.id], wn_names[wn.id])
+
+        print(f"  Starting {len(worker_nodes)} NES worker(s)...")
+        await asyncio.gather(*(_start_worker(wn) for wn in worker_nodes))
+
+        print(f"  Waiting for TCP sources to report ready ('{READY_SIGNAL}')...")
+        await asyncio.gather(*(
+            _poll_for_pattern(src_conn, name, READY_SIGNAL, timeout=READY_TIMEOUT, label=name)
+            for name in (bid_name, auc_name, person_name)
+        ))
+        print("  Sources are ready.")
+
+        for rep in range(1, exp.repetitions + 1):
+            await _run_nes_oss_repetition(
+                rep=rep,
+                total_reps=exp.repetitions,
+                exp=exp,
+                snk_conn=snk_conn,
+                snk_home=snk_home,
+                sink_name=sink_name,
+            )
+    finally:
+        print("  Stopping containers...")
+        await _graceful_stop_tcp(src_conn, [bid_name, auc_name, person_name])
+        await _graceful_stop_tcp(snk_conn, [sink_name])
+        for wn in worker_nodes:
+            await _run(
+                worker_conns[wn.id],
+                f"mkdir -p {worker_homes[wn.id]}/logs && docker logs {wn_names[wn.id]} "
+                f"> {worker_homes[wn.id]}/logs/nes-oss-worker.log 2>&1",
+                check=False,
+            )
+            await _stop_containers(worker_conns[wn.id], [wn_names[wn.id]])
+
+        print("\n  Preprocessing remote latency logs before download...")
+        await asyncio.gather(
+            _run_remote_latency_preprocessing(
+                src_conn, node_label=src.id, node_home=src_home, remote_logs=f"{src_home}/logs", remote_user=src.user,
+            ),
+            _run_remote_latency_preprocessing(
+                snk_conn, node_label=snk.id, node_home=snk_home, remote_logs=f"{snk_home}/logs", remote_user=snk.user,
+            ),
+        )
+
+        print(f"\n  Downloading logs to {output_dir}/...")
+        if output_dir.exists():
+            shutil.rmtree(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        await _download_logs(src_conn, f"{src_home}/logs", output_dir / src.id)
+        await _download_logs(snk_conn, f"{snk_home}/logs", output_dir / snk.id)
+        for wn in worker_nodes:
+            await _download_logs(worker_conns[wn.id], f"{worker_homes[wn.id]}/logs", output_dir / wn.id)
+        print(f"  Logs saved to {output_dir}")
+
 # Top-level entry point
 
 async def run_experiments(
@@ -3412,7 +3821,25 @@ async def run_experiments(
                   f"   Placement: {exp.placement_method or 'default'}")
             print(f"{'='*60}")
 
-            if exp.system == "nes":
+            if exp.system == "nes_oss":
+                await _run_nes_oss_experiment(
+                    exp=exp,
+                    topology_file=topology_file,
+                    src=src,
+                    src_conn=src_conn,
+                    src_home=src_home,
+                    snk=snk,
+                    snk_conn=snk_conn,
+                    snk_home=snk_home,
+                    worker_nodes=worker_nodes,
+                    worker_conns=worker_conns,
+                    worker_homes=worker_homes,
+                    output_dir=output_base / exp.name,
+                    qcfg=qcfg,
+                    start_with_rep=start_with_rep,
+                    latency=latency,
+                )
+            elif exp.system == "nes":
                 await _run_nes_experiment(
                     exp=exp,
                     topology_file=topology_file,

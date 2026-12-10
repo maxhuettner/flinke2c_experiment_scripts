@@ -1,0 +1,26 @@
+# NES (system: nes_oss) version of ../flink/q8.sql
+# Conditional(...) is NES's CASE WHEN.
+# The sink is placed on the NES worker next to the sink node and writes to the sink node's Rust TCP sink (port 9000);
+# cli/experiment.py fills in host, socket_host and socket_port.
+
+query: |
+  SELECT id, name, p_start AS stime, Conditional(p_latency >= a_latency, p_latency, a_latency) AS latency_ts
+  FROM (SELECT id, name, p_latency, start AS p_start, end AS p_end
+        FROM (SELECT id, name, MAX(latency_ts) AS p_latency, start, end
+              FROM persons GROUP BY id, name WINDOW TUMBLING(dateTime, SIZE 10 SEC)))
+  INNER JOIN (SELECT seller, a_latency, start AS a_start, end AS a_end
+              FROM (SELECT seller, MAX(latency_ts) AS a_latency, start, end
+                    FROM auctions GROUP BY seller WINDOW TUMBLING(dateTime, SIZE 10 SEC)))
+  ON id = seller AND p_start = a_start AND p_end = a_end
+  WINDOW TUMBLING(p_start, a_start, SIZE 10 SEC)
+  INTO nexmark_q8
+
+sinks:
+  - name: nexmark_q8
+    type: TCP
+    schema:
+      - { name: id, type: INT64 }
+      - { name: name, type: VARSIZED }
+      - { name: stime, type: UINT64 }
+      - { name: latency_ts, type: INT64 }
+    parser_config: { type: FE2C }

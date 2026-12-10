@@ -1,0 +1,64 @@
+# Flink, flinke2c (BFS TOP_DOWN / BOTTOM_UP) and OSS NebulaStream (ILP, BFS TOP_DOWN / BOTTOM_UP) on any topology.
+#
+# Every query in `queries` runs on every variant in `systems`; the experiment is named <variant>_<query>_<topology>, where
+# <topology> is the topology's short_name (config/topologies/*.json: e2c, e2cs, eh, ehs, wan (= wan-split), wan_unsplit, cloud, on_prem).
+# Everything topology-specific comes from the topology, so this one file serves all of them:
+#   - the source split: *-split.json attach auctions at N4 and bids/persons at N5 (NES runs each physical source there),
+#   - flinke2c's GraphML: configs/flink/coordinator/<topology file stem>.graphml (the *-split ones pin the sources),
+#   - the capacity: the `slots` table in configs/flink/query_config.yml (same for Flink task slots and NES operators).
+#
+# Usage (-f defaults to the topology the last `sim setup` deployed):
+#   sim setup      -f config/topologies/wan-split.json
+#   sim experiment -e exp_management/experiments.oss.yml --dry-run          # list what would run
+#   sim experiment -e exp_management/experiments.oss.yml                    # everything
+#   sim experiment -e exp_management/experiments.oss.yml -s flink           # all Flink variants (engine)
+#   sim experiment -e exp_management/experiments.oss.yml -s flinke2c -p TD  # flinke2c TOP_DOWN only (tag + placement)
+#   sim experiment -e exp_management/experiments.oss.yml -q q3n -q q8       # two queries on all systems
+#   sim experiment -e exp_management/experiments.oss.yml -p ILP             # NES default placement only
+#   sim experiment -f config/topologies/wan.json -e ...                     # unsplit wan on a deployed wan-split
+# Filters: -q query, -s variant | engine (flink, nes_oss) | tag (globs ok), -p TOP_DOWN|TD, BOTTOM_UP|BU, ILP, DEFAULT,
+# -n name glob; one kind ANDs with the others, repeated values of one kind OR.
+#
+# q3, q4 and q7 have unwindowed joins, which NES does not support, so every system runs their windowed variants q3n, q4n
+# and q7n (see queries/flink/q3n.sql, q4n.sql, q7n.sql). q5 and q7n give wrong results on NES (self-joins of the bids
+# source), so they are not in `queries`; to run them on Flink only, add them and give the nes variants
+# `skip_queries: [q5, q7n]`. On the split topologies q1/q2 read only bids and are unaffected by the split (-q q3n -q q4n
+# -q q8 for the split-relevant ones).
+
+repetitions: 2
+
+queries: [q1, q2, q3n, q4n, q8]
+
+systems:
+  # Flink 2.2 default scheduler (sources cannot be pinned)
+  flink:
+    system: flink
+    tags: [flink_default]
+  # flinke2c: Flink with the BFS placement of the paper
+  flinke2c_td:
+    system: flink
+    placement_method: TOP_DOWN
+    tags: [flinke2c, bfs]
+  flinke2c_bu:
+    system: flink
+    placement_method: BOTTOM_UP
+    tags: [flinke2c, bfs]
+  # OSS NebulaStream: default ILP placement and the same BFS placement (optimizer.placement_strategy BFS_*)
+  nes_oss:
+    system: nes_oss
+    tags: [nes]
+  nes_oss_td:
+    system: nes_oss
+    placement_method: TOP_DOWN
+    tags: [nes, bfs]
+  nes_oss_bu:
+    system: nes_oss
+    placement_method: BOTTOM_UP
+    tags: [nes, bfs]
+  # Not part of the paper's comparison right now:
+  # flink_det:
+  #   system: flink
+  #   placement_method: DETERMINISTIC
+  # capsys:
+  #   system: flink
+  #   placement_method: CAPSYS

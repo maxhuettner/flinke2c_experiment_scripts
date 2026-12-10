@@ -1,0 +1,23 @@
+# NES (system: nes_oss) version of ../flink/q3n.sql
+# The sink is placed on the NES worker next to the sink node and writes to the sink node's Rust TCP sink (port 9000);
+# cli/experiment.py fills in host, socket_host and socket_port.
+
+query: |
+  SELECT name, city, state, id, Conditional(a_latency >= p_latency, a_latency, p_latency) AS latency_ts
+  FROM (SELECT id, seller, dateTime AS a_time, latency_ts AS a_latency FROM auctions WHERE category = INT64(10))
+  INNER JOIN (SELECT id AS p_id, name, city, state, dateTime AS p_time, latency_ts AS p_latency FROM persons
+              WHERE state = VARSIZED('OR') OR state = VARSIZED('ID') OR state = VARSIZED('CA'))
+  ON seller = p_id
+  WINDOW TUMBLING(a_time, p_time, SIZE 24 HOURS)
+  INTO nexmark_q3
+
+sinks:
+  - name: nexmark_q3
+    type: TCP
+    schema:
+      - { name: name, type: VARSIZED }
+      - { name: city, type: VARSIZED }
+      - { name: state, type: VARSIZED }
+      - { name: id, type: INT64 }
+      - { name: latency_ts, type: INT64 }
+    parser_config: { type: FE2C }

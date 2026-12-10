@@ -1,0 +1,9 @@
+# Small first run to check the setup and the early results (see ../README.md).
+seed: 1
+include_e2c: true          # also network_sim's real edge-to-cloud topology (single source, per-query capacities)
+workers: [8, 32, 128]      # synthetic layered edge-to-cloud topologies
+degrees: [2, 4]            # links per worker to the next tier
+sources: [1, 4]            # physical sources per logical source (bids/auctions/persons), on distinct edge workers
+queries: [q1, q2, q3n, q4n, q8]
+strategies: [ILP, BFS_TD, BFS_BU]
+capacity: 4                # max_operators per worker (synthetic topologies); q4n needs >= 3 on some worker

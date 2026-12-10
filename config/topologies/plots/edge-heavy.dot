@@ -1,0 +1,20 @@
+digraph topology {
+  label="edge-heavy"; labelloc=t; fontsize=18; fontname="Helvetica";
+  rankdir=BT; nodesep=0.5; ranksep=0.7;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11];
+  edge [fontname="Helvetica", fontsize=9, color="#555555"];
+  "snk" [label="snk\nc6g.large\n10.10.0.10", shape=house, style="filled", penwidth=2, fillcolor="#dbeafe"];
+  "N1" [label="N1\nc6g.large\n10.10.0.11", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
+  "N2" [label="N2\nzs01\ncpu 50%\n10.10.0.12", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
+  "N3" [label="N3\nzs02\ncpu 50%\n10.10.0.13", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
+  "N4" [label="N4\nzs03\ncpu 40%\n10.10.0.14", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
+  "N5" [label="N5\nzs04\ncpu 30%\n10.10.0.15", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
+  "src" [label="src\nzs05\n10.10.0.16", shape=invhouse, style="filled", penwidth=2, fillcolor="#d1fae5"];
+  "src" -> "N5" [];
+  "N5" -> "N4" [label="500 Mbit/s"];
+  "N4" -> "N2" [label="1000 Mbit/s"];
+  "N4" -> "N3" [label="1000 Mbit/s"];
+  "N2" -> "N1" [];
+  "N3" -> "N1" [];
+  "N1" -> "snk" [];
+}

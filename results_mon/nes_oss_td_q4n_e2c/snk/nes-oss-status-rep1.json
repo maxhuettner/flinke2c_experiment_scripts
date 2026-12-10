@@ -1,0 +1,92 @@
+[
+  {
+    "dropped": false,
+    "error": null,
+    "fragments": [
+      {
+        "current_state": "Running",
+        "desired_state": "Completed",
+        "error": null,
+        "host_addr": "10.10.0.11:18080",
+        "id": 1,
+        "last_observed_at": "2026-12-09T18:24:49.208995388Z",
+        "num_operators": 4,
+        "query_id": 1,
+        "start_timestamp": "2026-12-09T18:24:44.759Z",
+        "stop_timestamp": null,
+        "worker_state": "Active"
+      },
+      {
+        "current_state": "Running",
+        "desired_state": "Completed",
+        "error": null,
+        "host_addr": "10.10.0.12:18080",
+        "id": 2,
+        "last_observed_at": "2026-12-09T18:24:49.206187097Z",
+        "num_operators": 4,
+        "query_id": 1,
+        "start_timestamp": "2026-12-09T18:24:44.309Z",
+        "stop_timestamp": null,
+        "worker_state": "Active"
+      },
+      {
+        "current_state": "Running",
+        "desired_state": "Completed",
+        "error": null,
+        "host_addr": "10.10.0.13:18080",
+        "id": 3,
+        "last_observed_at": "2026-12-09T18:24:49.217516590Z",
+        "num_operators": 2,
+        "query_id": 1,
+        "start_timestamp": "2026-12-09T18:24:44.277Z",
+        "stop_timestamp": null,
+        "worker_state": "Active"
+      },
+      {
+        "current_state": "Running",
+        "desired_state": "Completed",
+        "error": null,
+        "host_addr": "10.10.0.13:18080",
+        "id": 4,
+        "last_observed_at": "2026-12-09T18:24:49.217516590Z",
+        "num_operators": 2,
+        "query_id": 1,
+        "start_timestamp": "2026-12-09T18:24:44.277Z",
+        "stop_timestamp": null,
+        "worker_state": "Active"
+      },
+      {
+        "current_state": "Running",
+        "desired_state": "Completed",
+        "error": null,
+        "host_addr": "10.10.0.15:18080",
+        "id": 5,
+        "last_observed_at": "2026-12-09T18:24:49.219953765Z",
+        "num_operators": 1,
+        "query_id": 1,
+        "start_timestamp": "2026-12-09T18:24:44.847Z",
+        "stop_timestamp": null,
+        "worker_state": "Active"
+      },
+      {
+        "current_state": "Running",
+        "desired_state": "Completed",
+        "error": null,
+        "host_addr": "10.10.0.15:18080",
+        "id": 6,
+        "last_observed_at": "2026-12-09T18:24:49.219953765Z",
+        "num_operators": 1,
+        "query_id": 1,
+        "start_timestamp": "2026-12-09T18:24:45.051Z",
+        "stop_timestamp": null,
+        "worker_state": "Active"
+      }
+    ],
+    "id": 1,
+    "name": "D41A7C05-41C3-4A90-8DC7-0F5FFE385081",
+    "sql": "SELECT category AS id, AVG(final) AS final, MAX(q_latency) AS latency_ts\nFROM (SELECT id, category, MAX(price) AS final, MAX(Conditional(b_latency >= a_latency, b_latency, a_latency)) AS q_latency, start, end\n      FROM (SELECT * FROM (SELECT auction, price, dateTime AS b_time, latency_ts AS b_latency FROM bids)\n            INNER JOIN (SELECT id, category, dateTime AS a_time, expires, latency_ts AS a_latency FROM auctions)\n            ON auction = id\n            WINDOW TUMBLING(b_time, a_time, SIZE 24 HOURS))\n      WHERE b_time >= a_time AND b_time <= expires\n      GROUP BY id, category WINDOW TUMBLING(start, SIZE 24 HOURS))\nGROUP BY category WINDOW TUMBLING(start, SIZE 24 HOURS)\nINTO nexmark_q4\n",
+    "start_timestamp": "2026-12-09T18:24:44.277Z",
+    "state": "Running",
+    "stop_timestamp": null
+  }
+]

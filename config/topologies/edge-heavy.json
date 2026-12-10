@@ -1,4 +1,5 @@
 {
+  "short_name": "eh",
   "nodes": [
     { "id": "snk", "address": "10.10.0.10", "cloud_instance_type": "c6g.large", "node_type": "sink"},
     { "id": "N1", "address": "10.10.0.11", "cloud_instance_type": "c6g.large", "node_type": "compute"},

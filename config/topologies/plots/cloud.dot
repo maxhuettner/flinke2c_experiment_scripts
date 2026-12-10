@@ -1,0 +1,15 @@
+digraph topology {
+  label="cloud"; labelloc=t; fontsize=18; fontname="Helvetica";
+  rankdir=BT; nodesep=0.5; ranksep=0.7;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11];
+  edge [fontname="Helvetica", fontsize=9, color="#555555"];
+  subgraph cluster_0 { label="cloud: all-to-all"; style="dashed,rounded"; color="#888888"; fontsize=10;
+    "snk" [label="snk\nc6g.large\n10.10.0.10", shape=house, style="filled", penwidth=2, fillcolor="#dbeafe"];
+    "N1" [label="N1\nc6g.large\n10.10.0.11", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
+    "N2" [label="N2\nc6g.large\n10.10.0.12", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
+    "N3" [label="N3\nc6g.large\n10.10.0.13", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
+    "N4" [label="N4\nc6g.large\n10.10.0.14", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
+    "N5" [label="N5\nc6g.large\n10.10.0.15", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
+    "src" [label="src\nm6g.medium\n10.10.0.16", shape=invhouse, style="filled", penwidth=2, fillcolor="#dbeafe"];
+  }
+}

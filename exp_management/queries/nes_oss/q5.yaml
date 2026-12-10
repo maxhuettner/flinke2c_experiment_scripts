@@ -1,0 +1,27 @@
+# NES (system: nes_oss) version of ../flink/q5.sql
+# WRONG RESULTS on NES (ac7c61af54): joins of a source with itself (here: bids with an aggregate of bids) are broken.
+# The sink is placed on the NES worker next to the sink node and writes to the sink node's Rust TCP sink (port 9000);
+# cli/experiment.py fills in host, socket_host and socket_port.
+
+query: |
+  SELECT auction, num, latency_ts
+  FROM (SELECT auction, num, latency_ts, start AS auction_start
+        FROM (SELECT auction, COUNT(auction) AS num, MAX(latency_ts) AS latency_ts, start
+              FROM bids GROUP BY auction WINDOW SLIDING(dateTime, SIZE 10 SEC, ADVANCE BY 2 SEC)))
+  INNER JOIN (SELECT maxn, start AS max_start
+              FROM (SELECT MAX(num_per_auction) AS maxn, start
+                    FROM (SELECT auction, COUNT(auction) AS num_per_auction, start
+                          FROM bids GROUP BY auction WINDOW SLIDING(dateTime, SIZE 10 SEC, ADVANCE BY 2 SEC))
+                    WINDOW TUMBLING(start, SIZE 2 SEC)))
+  ON auction_start = max_start AND num >= maxn
+  WINDOW TUMBLING(auction_start, max_start, SIZE 2 SEC)
+  INTO nexmark_q5
+
+sinks:
+  - name: nexmark_q5
+    type: TCP
+    schema:
+      - { name: auction, type: INT64 }
+      - { name: num, type: UINT64 }
+      - { name: latency_ts, type: INT64 }
+    parser_config: { type: FE2C }

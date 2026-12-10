@@ -30,11 +30,13 @@ docker_images_by_node_type:
   sink:
     - maxhue/tcp-streaming
     - maxhue/nes-coordinator
+    - maxhue/nes-oss-cli
     - maxhue/flinke2c
     - prom/prometheus:latest
   compute:
     - maxhue/flinke2c
     - maxhue/nes-worker
+    - maxhue/nes-oss-worker
 
 # Refresh configured images on every setup run so reused tags (e.g. latest) are
 # up to date across cloud/on-prem nodes.

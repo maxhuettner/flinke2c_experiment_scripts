@@ -1,0 +1,18 @@
+# NES (system: nes_oss) version of ../flink/q1.sql
+# The sink is placed on the NES worker next to the sink node and writes to the sink node's Rust TCP sink (port 9000);
+# cli/experiment.py fills in host, socket_host and socket_port.
+
+query: |
+  SELECT auction, bidder, 0.908 * price AS price, dateTime, extra, latency_ts FROM bids INTO nexmark_q1
+
+sinks:
+  - name: nexmark_q1
+    type: TCP
+    schema:
+      - { name: auction, type: INT64 }
+      - { name: bidder, type: INT64 }
+      - { name: price, type: FLOAT64 }
+      - { name: dateTime, type: UINT64 }
+      - { name: extra, type: VARSIZED }
+      - { name: latency_ts, type: INT64 }
+    parser_config: { type: FE2C }

@@ -1,0 +1,42 @@
+digraph topology {
+  label="wan-split"; labelloc=t; fontsize=18; fontname="Helvetica";
+  rankdir=BT; nodesep=0.5; ranksep=0.7;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11];
+  edge [fontname="Helvetica", fontsize=9, color="#555555"];
+  subgraph cluster_0 { label="us-east-1: all-to-all"; style="dashed,rounded"; color="#888888"; fontsize=10;
+    "N11" [label="N11\nc6g.large\n10.30.0.11", shape=box, style="rounded,filled", penwidth=1, fillcolor="#fde68a"];
+    "N12" [label="N12\nc6g.large\n10.30.0.12", shape=box, style="rounded,filled", penwidth=1, fillcolor="#fde68a"];
+    "N13" [label="N13\nc6g.large\n10.30.0.13", shape=box, style="rounded,filled", penwidth=1, fillcolor="#fde68a"];
+    "N14" [label="N14\nc6g.large\n10.30.0.14", shape=box, style="rounded,filled", penwidth=1, fillcolor="#fde68a"];
+    "N15" [label="N15\nc6g.large\n10.30.0.15", shape=box, style="rounded,filled", penwidth=1, fillcolor="#fde68a"];
+    "snk" [label="snk\nc6g.large\n10.30.0.10", shape=house, style="filled", penwidth=2, fillcolor="#fde68a"];
+  }
+  "src" [label="src\nzs06\n10.10.0.10", shape=invhouse, style="filled", penwidth=2, fillcolor="#d1fae5"];
+  "N1" [label="N1\nt4g.medium\n10.20.0.10", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
+  "N2" [label="N2\nzs02\ncpu 60%\n10.10.0.12", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
+  "N3" [label="N3\nzs03\ncpu 55%\n10.10.0.13", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
+  "N4" [label="N4\nzs04\ncpu 50%\n10.10.0.14", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
+  "N5" [label="N5\nzs05\ncpu 40%\n10.10.0.15", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
+  "N6" [label="N6\nt4g.medium\n10.20.0.11", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
+  "N7" [label="N7\nt4g.medium\n10.20.0.12", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
+  "N8" [label="N8\nc6g.medium\n10.20.0.13", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
+  "N9" [label="N9\nc6g.medium\n10.20.0.14", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
+  "N10" [label="N10\nc6g.medium\n10.20.0.15", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
+  "src" -> "N5" [label="bids, persons", color="#b45309", fontcolor="#b45309", penwidth=2];
+  "src" -> "N4" [label="auctions", color="#b45309", fontcolor="#b45309", penwidth=2];
+  "N5" -> "N4" [label="600 Mbit/s"];
+  "N5" -> "N3" [label="600 Mbit/s"];
+  "N4" -> "N2" [label="1000 Mbit/s"];
+  "N3" -> "N2" [label="1000 Mbit/s"];
+  "N3" -> "N1" [label="500 Mbit/s"];
+  "N1" -> "N6" [label="500 Mbit/s"];
+  "N2" -> "N7" [];
+  "N6" -> "N8" [label="600 Mbit/s"];
+  "N7" -> "N8" [label="600 Mbit/s"];
+  "N8" -> "N9" [label="1000 Mbit/s"];
+  "N8" -> "N10" [label="1000 Mbit/s"];
+  "N9" -> "N10" [label="1000 Mbit/s"];
+  "N8" -> "N11" [];
+  "N9" -> "N12" [];
+  "N10" -> "N13" [];
+}

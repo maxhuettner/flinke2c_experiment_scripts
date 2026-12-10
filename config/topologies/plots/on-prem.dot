@@ -1,0 +1,13 @@
+digraph topology {
+  label="on-prem"; labelloc=t; fontsize=18; fontname="Helvetica";
+  rankdir=BT; nodesep=0.5; ranksep=0.7;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11];
+  edge [fontname="Helvetica", fontsize=9, color="#555555"];
+  "snk" [label="snk\nzs01\n10.10.2.181", shape=house, style="filled", penwidth=2, fillcolor="#d1fae5"];
+  "N1" [label="N1\nzs02\n10.10.2.182", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
+  "N2" [label="N2\nzs03\n10.10.2.183", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
+  "N3" [label="N3\nzs08\n10.10.2.188", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
+  "N4" [label="N4\nzs05\n10.10.2.185", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
+  "N5" [label="N5\nzs06\n10.10.2.186", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
+  "src" [label="src\nzs07\n10.10.2.187", shape=invhouse, style="filled", penwidth=2, fillcolor="#d1fae5"];
+}

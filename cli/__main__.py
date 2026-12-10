@@ -6,9 +6,10 @@ Usage (after `pip install -e .`):
     sim destroy    -f config/topologies/1.json
     sim run        -f config/topologies/1.json -c "uname -a"
     sim run        -f config/topologies/1.json -c "ping -c3 10.10.10.3" -n a -n b
-    sim experiment -f config/topologies/edge-to-cloud.json \\
-                   -e exp_management/experiments.yml \\
-                   [-o results/] [--skip-data-upload]
+    sim experiment [-f config/topologies/edge-to-cloud.json] \\
+                   -e exp_management/experiments.oss.yml \\
+                   [-q q3n] [-s flinke2c] [-p TD] [--dry-run] [-o results/] [--skip-data-upload]
+                   (-f defaults to the topology the last `sim setup` deployed)
 
 Environment variables (can be placed in .env):
     SSH_KEY_PATH            Private key for SSH/Ansible (default: ~/.ssh/id_ed25519)
@@ -25,6 +26,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -52,6 +54,8 @@ ANSIBLE_INVENTORY = ANSIBLE_DIR / "inventory/generated_hosts.yml"
 ANSIBLE_ONPREM = ANSIBLE_DIR / "inventory/onprem.yml"
 PROMETHEUS_TEMPLATE = Path("config/prometheus/prometheus.yml.j2")
 PROMETHEUS_CONFIG = Path("config/prometheus/prometheus.yml")
+# Copy of the topology the last `sim setup` deployed (+ deployed_from / deployed_at), so that later commands can omit -f.
+DEPLOYED_TOPOLOGY = Path(".sim/deployed-topology.json")
 
 
 # Helpers
@@ -227,6 +231,59 @@ def _write_prometheus_config(graph) -> None:
     print(f"  wrote {PROMETHEUS_CONFIG}")
 
 
+# Deployed topology
+
+def _record_deployed_topology(topology_file: str) -> None:
+    raw = json.loads(Path(topology_file).read_text())
+    raw["deployed_from"] = str(Path(topology_file))
+    raw["deployed_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+    DEPLOYED_TOPOLOGY.parent.mkdir(parents=True, exist_ok=True)
+    DEPLOYED_TOPOLOGY.write_text(json.dumps(raw, indent=2) + "\n")
+    print(f"  recorded the deployed topology in {DEPLOYED_TOPOLOGY} (later commands can omit -f)")
+
+
+def _deployment_mismatches(topology_file: str) -> list[str]:
+    """What topology_file needs that the deployed topology does not provide: nodes (same id and address) and links
+    (same endpoints and speed, incl. the implicit all-to-all links). Empty if it runs on the deployment, e.g. the
+    unsplit topology on a deployed split topology (which only adds links)."""
+    want, have = load_topology(topology_file), load_topology(str(DEPLOYED_TOPOLOGY))
+    problems = []
+    for n, d in want.nodes(data=True):
+        if n not in have:
+            problems.append(f"node {n} is not deployed")
+        elif d["data"].address != have.nodes[n]["data"].address:
+            problems.append(f"node {n}: address {d['data'].address}, deployed {have.nodes[n]['data'].address}")
+    for a, b, d in want.edges(data=True):
+        if not have.has_edge(a, b):
+            problems.append(f"link {a} - {b} is not deployed")
+        elif d.get("speed") != have.edges[a, b].get("speed"):
+            problems.append(f"link {a} - {b}: speed {d.get('speed')}, deployed {have.edges[a, b].get('speed')}")
+    return problems
+
+
+def _resolve_topology(topology_file: Optional[str]) -> str:
+    """-f if given (checked against the deployment, if one is recorded), else the topology `sim setup` deployed."""
+    if not DEPLOYED_TOPOLOGY.exists():
+        if topology_file is None:
+            raise click.ClickException(f"No -f given and no deployed topology recorded ({DEPLOYED_TOPOLOGY}): run 'sim setup -f ...' or pass -f.")
+        return topology_file
+    deployed_from = json.loads(DEPLOYED_TOPOLOGY.read_text()).get("deployed_from", "")
+    if topology_file is None:
+        if not Path(deployed_from).exists():
+            raise click.ClickException(f"The deployed topology {deployed_from} no longer exists; pass -f.")
+        topology_file = deployed_from
+        print(f"Topology: {topology_file} (deployed by 'sim setup')")
+    problems = _deployment_mismatches(topology_file)
+    if problems:
+        raise click.ClickException(
+            f"{topology_file} does not fit the deployed topology {deployed_from}:\n  " + "\n  ".join(problems)
+            + "\nRun 'sim setup -f " + topology_file + "' first."
+        )
+    if Path(topology_file).resolve() != Path(deployed_from).resolve():
+        print(f"Topology: {topology_file} (runs on the deployed {deployed_from})")
+    return topology_file
+
+
 # CLI
 
 @click.group()
@@ -289,6 +346,22 @@ def setup(topology_file: str) -> None:
     # Reboot only cloud nodes after setup, on-prem hosts are left alone.
     if instance_map:
         _run(["ansible-playbook", "playbooks/reboot-cloud.yml"], cwd=ANSIBLE_DIR)
+    _record_deployed_topology(topology_file)
+
+
+@main.command("deployed")
+@click.option("-f", "--topology-file", default=None,
+              help="Record this topology as deployed, without provisioning (e.g. for a setup done before the record existed)")
+def deployed_cmd(topology_file: Optional[str]) -> None:
+    """Show the topology the last 'sim setup' deployed, or record one with -f."""
+    if topology_file:
+        load_topology(topology_file)
+        _record_deployed_topology(topology_file)
+        return
+    if not DEPLOYED_TOPOLOGY.exists():
+        raise click.ClickException(f"No deployed topology recorded ({DEPLOYED_TOPOLOGY}).")
+    raw = json.loads(DEPLOYED_TOPOLOGY.read_text())
+    print(f"{raw.get('deployed_from')} (short name {raw.get('short_name', '-')}, deployed {raw.get('deployed_at')})")
 
 
 @main.command("gen-inventory")
@@ -365,6 +438,9 @@ def destroy(topology_file: str) -> None:
     print(f"  wrote {ANSIBLE_INVENTORY}")
 
     _run(["ansible-playbook", "playbooks/wireguard-cleanup.yml"], cwd=ANSIBLE_DIR)
+    if DEPLOYED_TOPOLOGY.exists():
+        DEPLOYED_TOPOLOGY.unlink()
+        print(f"  removed {DEPLOYED_TOPOLOGY}")
 
     if not _has_cloud_instances(tfvars_by_region):
         print("  no cloud nodes in topology; skipping Terraform destroy")
@@ -388,14 +464,14 @@ def destroy(topology_file: str) -> None:
 
 
 @main.command("run")
-@click.option("-f", "--topology-file", required=True, help="Path to topology JSON")
+@click.option("-f", "--topology-file", default=None, help="Ignored; the nodes come from the Ansible inventory")
 @click.option("-c", "--command", required=True, help="Shell command to run on nodes")
 @click.option(
     "-n", "--node", "nodes",
     multiple=True,
     help="Limit to specific node ids (repeatable, default: all)",
 )
-def run_cmd(topology_file: str, command: str, nodes: tuple[str, ...]) -> None:
+def run_cmd(topology_file: Optional[str], command: str, nodes: tuple[str, ...]) -> None:
     """Run a shell command on all (or selected) nodes via SSH and stream output."""
     from cli.ssh import run_command
 
@@ -647,11 +723,56 @@ def discover_edges_cmd(topology_file: str, apply: bool, direct: bool, probe_port
     print("Run tools/topology_to_graphml.py to regenerate the .graphml file.")
 
 
+_TOPOLOGY_OPTION = click.option(
+    "-f", "--topology-file", default=None,
+    help="Path to topology JSON (default: the topology the last 'sim setup' deployed). It must fit the deployment: "
+         "e.g. the unsplit topology on a deployed split topology works, the other way round does not.",
+)
+
+
+def _selection_options(fn):
+    """--query/--system/--placement/--name/--dry-run, see cli.experiment.select_experiments."""
+    for opt in reversed([
+        click.option("-q", "--query", "queries", multiple=True, help="Only these queries (repeatable)."),
+        click.option("-s", "--system", "systems", multiple=True,
+                     help="Only these systems: variant (flinke2c_td), engine (flink, nes_oss) or tag; globs allowed "
+                          "(repeatable)."),
+        click.option("-p", "--placement", "placements", multiple=True,
+                     help="Only these placements: TOP_DOWN|TD, BOTTOM_UP|BU, ILP (NES default), DEFAULT (no "
+                          "placement_method: Flink default and NES ILP), CAPSYS, ... (repeatable)."),
+        click.option("-n", "--name", "names", multiple=True, help="Only experiments whose name matches (glob, repeatable)."),
+        click.option("--dry-run", is_flag=True, help="List the selected experiments and exit."),
+    ]):
+        fn = opt(fn)
+    return fn
+
+
+def _load_selected_experiments(experiments_file, topology_file, queries, systems, placements, names, dry_run):
+    from cli.experiment import load_experiments, placement_label, select_experiments, topology_short_name
+
+    try:
+        experiments = load_experiments(experiments_file, suffix=topology_short_name(topology_file))
+    except (FileNotFoundError, KeyError, yaml.YAMLError) as exc:
+        raise click.ClickException(f"Failed to load experiments file: {exc}") from exc
+    if not experiments:
+        raise click.ClickException("No experiments defined in the experiments file.")
+    selected = select_experiments(experiments, queries, systems, placements, names)
+    print(f"Selected {len(selected)} of {len(experiments)} experiment(s) from {experiments_file}")
+    if not selected:
+        raise click.ClickException("No experiment matches the given --query/--system/--placement/--name filters.")
+    if dry_run or len(selected) < len(experiments):
+        for e in selected:
+            print(f"  {e.name:28s} {e.query:4s} {e.system:8s} {placement_label(e):10s} reps={e.repetitions}")
+    if dry_run:
+        raise SystemExit(0)
+    return selected
+
+
 @main.command("experiment")
-@click.option("-f", "--topology-file", required=True, help="Path to topology JSON")
+@_TOPOLOGY_OPTION
 @click.option(
     "-e", "--experiments-file", required=True,
-    help="Path to experiments YAML (see exp_management/experiments.example.yml)",
+    help="Path to experiments YAML (see exp_management/experiments.oss.yml)",
 )
 @click.option(
     "-o", "--output-dir", default="results", show_default=True,
@@ -673,13 +794,19 @@ def discover_edges_cmd(topology_file: str, apply: bool, direct: bool, probe_port
     show_default=True,
     help="Forward --latency to source/sink containers",
 )
+@_selection_options
 def experiment_cmd(
-    topology_file: str,
+    topology_file: Optional[str],
     experiments_file: str,
     output_dir: str,
     skip_data_upload: bool,
     start_with_rep: int | None,
     latency: bool,
+    queries: tuple[str, ...],
+    systems: tuple[str, ...],
+    placements: tuple[str, ...],
+    names: tuple[str, ...],
+    dry_run: bool,
 ) -> None:
     """Run a batch of streaming experiments on the provisioned nodes.
 
@@ -688,7 +815,12 @@ def experiment_cmd(
     OUTPUT_DIR/<experiment-name>/. Uploads source data on the first run
     unless --skip-data-upload.
     """
-    from cli.experiment import load_experiments, run_experiments
+    from cli.experiment import run_experiments
+
+    topology_file = _resolve_topology(topology_file)
+    experiments = _load_selected_experiments(
+        experiments_file, topology_file, queries, systems, placements, names, dry_run
+    )
 
     ssh_key = _load_ssh_key_path()
     if not ssh_key:
@@ -696,16 +828,6 @@ def experiment_cmd(
             "No SSH key found. Set SSH_KEY_PATH (or ANSIBLE_SSH_KEY_PATH) in .env."
         )
     passphrase = os.environ.get("SSH_KEY_PASSPHRASE")
-
-    try:
-        experiments = load_experiments(experiments_file)
-    except (FileNotFoundError, KeyError, yaml.YAMLError) as exc:
-        raise click.ClickException(f"Failed to load experiments file: {exc}") from exc
-
-    if not experiments:
-        raise click.ClickException("No experiments defined in the experiments file.")
-
-    print(f"Loaded {len(experiments)} experiment(s) from {experiments_file}")
 
     try:
         asyncio.run(
@@ -725,7 +847,7 @@ def experiment_cmd(
 
 
 @main.command("profile")
-@click.option("-f", "--topology-file", required=True, help="Path to topology JSON")
+@_TOPOLOGY_OPTION
 @click.option(
     "-e", "--experiments-file", required=True,
     help="Path to experiments YAML used to choose the Flink queries to profile",
@@ -740,14 +862,25 @@ def experiment_cmd(
     show_default=True,
     help="Forward --latency to source/sink containers",
 )
+@_selection_options
 def profile_cmd(
-    topology_file: str,
+    topology_file: Optional[str],
     experiments_file: str,
     skip_data_upload: bool,
     latency: bool,
+    queries: tuple[str, ...],
+    systems: tuple[str, ...],
+    placements: tuple[str, ...],
+    names: tuple[str, ...],
+    dry_run: bool,
 ) -> None:
     """Generate CAPSys schedulercfg files for the Flink queries in EXPERIMENTS_FILE."""
-    from cli.experiment import load_experiments, run_profiles
+    from cli.experiment import run_profiles
+
+    topology_file = _resolve_topology(topology_file)
+    experiments = _load_selected_experiments(
+        experiments_file, topology_file, queries, systems, placements, names, dry_run
+    )
 
     ssh_key = _load_ssh_key_path()
     if not ssh_key:
@@ -758,16 +891,6 @@ def profile_cmd(
 
     graph = load_topology(topology_file)
     _write_prometheus_config(graph)
-
-    try:
-        experiments = load_experiments(experiments_file)
-    except (FileNotFoundError, KeyError, yaml.YAMLError) as exc:
-        raise click.ClickException(f"Failed to load experiments file: {exc}") from exc
-
-    if not experiments:
-        raise click.ClickException("No experiments defined in the experiments file.")
-
-    print(f"Loaded {len(experiments)} experiment(s) from {experiments_file}")
 
     try:
         asyncio.run(

@@ -1,0 +1,27 @@
+# NES (system: nes_oss) version of ../flink/q7n.sql
+# WRONG RESULTS on NES (ac7c61af54): joins of a source with itself (here: bids with an aggregate of bids) are broken.
+# Flink fills the sink columns by position, so ../flink/q7n.sql writes price into bidder and vice versa; NES matches by
+# name, so the swap is explicit here.
+# The sink is placed on the NES worker next to the sink node and writes to the sink node's Rust TCP sink (port 9000);
+# cli/experiment.py fills in host, socket_host and socket_port.
+
+query: |
+  SELECT auction, price AS bidder, bidder AS price, dateTime, extra, latency_ts
+  FROM (SELECT auction, price, bidder, dateTime, extra, latency_ts FROM bids)
+  INNER JOIN (SELECT maxprice, start AS m_start
+              FROM (SELECT MAX(price) AS maxprice, start, end FROM bids WINDOW TUMBLING(dateTime, SIZE 10 SEC)))
+  ON price = maxprice
+  WINDOW TUMBLING(dateTime, m_start, SIZE 10 SEC)
+  INTO nexmark_q7
+
+sinks:
+  - name: nexmark_q7
+    type: TCP
+    schema:
+      - { name: auction, type: INT64 }
+      - { name: bidder, type: INT64 }
+      - { name: price, type: INT64 }
+      - { name: dateTime, type: UINT64 }
+      - { name: extra, type: VARSIZED }
+      - { name: latency_ts, type: INT64 }
+    parser_config: { type: FE2C }

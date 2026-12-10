@@ -1,4 +1,5 @@
 {
+  "short_name": "on_prem",
   "nodes": [
     { "id": "snk", "address": "10.10.2.181", "node_type": "sink", "on-prem-id": "zs01", "location": "on-prem"},
     { "id": "N1", "address": "10.10.2.182", "node_type": "compute", "on-prem-id": "zs02", "location": "on-prem"},

@@ -1,0 +1,58 @@
+# Sources for system: nes_oss (OSS NebulaStream), the same full schemas as ../flink/setup.sql.
+#
+# cli/experiment.py builds the nes-cli topology from this file, the query file (<query>.yaml) and the topology JSON:
+#   - every physical source is placed on the NES worker next to the source node and reads from the source node's
+#     Rust TCP source; SOURCE_PORT_<name> below is that port (10000 bids, 10001 auctions, 10002 persons, as for Flink).
+#   - source_config.socket_host is filled in with the source node's address.
+# The Rust sources use the FE2C wire format: length-prefixed frames, parsed by NES's FE2C input formatter.
+# Fields are NOT NULL (the nes-cli default): the source data has no NULL values.
+
+logical:
+  - name: persons
+    schema:
+      - { name: id, type: INT64 }
+      - { name: name, type: VARSIZED }
+      - { name: emailAddress, type: VARSIZED }
+      - { name: creditCard, type: VARSIZED }
+      - { name: city, type: VARSIZED }
+      - { name: state, type: VARSIZED }
+      - { name: dateTime, type: UINT64 }
+      - { name: extra, type: VARSIZED }
+      - { name: latency_ts, type: INT64 }
+  - name: auctions
+    schema:
+      - { name: id, type: INT64 }
+      - { name: itemName, type: VARSIZED }
+      - { name: description, type: VARSIZED }
+      - { name: initialBid, type: INT64 }
+      - { name: reserve, type: INT64 }
+      - { name: dateTime, type: UINT64 }
+      - { name: expires, type: UINT64 }
+      - { name: seller, type: INT64 }
+      - { name: category, type: INT64 }
+      - { name: extra, type: VARSIZED }
+      - { name: latency_ts, type: INT64 }
+  - name: bids
+    schema:
+      - { name: auction, type: INT64 }
+      - { name: bidder, type: INT64 }
+      - { name: price, type: INT64 }
+      - { name: channel, type: VARSIZED }
+      - { name: url, type: VARSIZED }
+      - { name: dateTime, type: UINT64 }
+      - { name: extra, type: VARSIZED }
+      - { name: latency_ts, type: INT64 }
+
+physical:
+  - logical: persons
+    type: TCP
+    source_config: { socket_port: 10002, framing: LENGTH_PREFIX }
+    parser_config: { type: FE2C }
+  - logical: auctions
+    type: TCP
+    source_config: { socket_port: 10001, framing: LENGTH_PREFIX }
+    parser_config: { type: FE2C }
+  - logical: bids
+    type: TCP
+    source_config: { socket_port: 10000, framing: LENGTH_PREFIX }
+    parser_config: { type: FE2C }

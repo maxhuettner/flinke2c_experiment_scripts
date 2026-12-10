@@ -1,0 +1,23 @@
+digraph topology {
+  label="edge-to-cloud"; labelloc=t; fontsize=18; fontname="Helvetica";
+  rankdir=BT; nodesep=0.5; ranksep=0.7;
+  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=11];
+  edge [fontname="Helvetica", fontsize=9, color="#555555"];
+  "snk" [label="snk\nc6g.large\n10.10.0.10", shape=house, style="filled", penwidth=2, fillcolor="#dbeafe"];
+  "N1" [label="N1\nc6g.large\n10.10.0.11", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
+  "N2" [label="N2\nc6g.large\n10.10.0.12", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
+  "N3" [label="N3\nzs01\ncpu 50%\n10.10.0.13", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
+  "N4" [label="N4\nzs02\ncpu 50%\n10.10.0.14", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
+  "N5" [label="N5\nzs03\ncpu 30%\n10.10.0.15", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
+  "src" [label="src\nzs04\n10.10.0.16", shape=invhouse, style="filled", penwidth=2, fillcolor="#d1fae5"];
+  "src" -> "N5" [];
+  "N5" -> "N3" [];
+  "N5" -> "N4" [];
+  "N3" -> "N1" [];
+  "N3" -> "N2" [];
+  "N4" -> "N1" [];
+  "N4" -> "N2" [];
+  "N1" -> "N2" [];
+  "N1" -> "snk" [];
+  "N2" -> "snk" [];
+}

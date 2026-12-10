@@ -1,0 +1,11 @@
+# Placement time vs topology size (see ../README.md). Capacity 8 per worker: twice what NES's ILP needs at most for
+# these queries, which in the smoke runs was always enough for the BFS greedy too. Analyze with --common, so only cases
+# that every strategy could place are compared.
+seed: 1
+include_e2c: true
+workers: [8, 16, 32, 64, 128, 256, 512]
+degrees: [2, 4]
+sources: [1, 4]
+queries: [q1, q2, q3n, q4n, q8]
+strategies: [ILP, BFS_TD, BFS_BU]
+capacity: 8
