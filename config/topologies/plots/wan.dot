@@ -12,6 +12,7 @@ digraph topology {
     "snk" [label="snk\nc6g.large\n10.30.0.10", shape=house, style="filled", penwidth=2, fillcolor="#fde68a"];
   }
   "src" [label="src\nzs06\n10.10.0.10", shape=invhouse, style="filled", penwidth=2, fillcolor="#d1fae5"];
+  "src_auctions" [label="src_auctions\nzs07\n10.10.0.11", shape=invhouse, style="filled", penwidth=2, fillcolor="#d1fae5"];
   "N1" [label="N1\nt4g.medium\n10.20.0.10", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
   "N2" [label="N2\nzs02\ncpu 60%\n10.10.0.12", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
   "N3" [label="N3\nzs03\ncpu 55%\n10.10.0.13", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
@@ -22,7 +23,8 @@ digraph topology {
   "N8" [label="N8\nc6g.medium\n10.20.0.13", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
   "N9" [label="N9\nc6g.medium\n10.20.0.14", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
   "N10" [label="N10\nc6g.medium\n10.20.0.15", shape=box, style="rounded,filled", penwidth=1, fillcolor="#dbeafe"];
-  "src" -> "N5" [];
+  "src" -> "N5" [label="bids, persons", color="#b45309", fontcolor="#b45309", penwidth=2];
+  "src_auctions" -> "N4" [label="auctions", color="#b45309", fontcolor="#b45309", penwidth=2];
   "N5" -> "N4" [label="600 Mbit/s"];
   "N5" -> "N3" [label="600 Mbit/s"];
   "N4" -> "N2" [label="1000 Mbit/s"];

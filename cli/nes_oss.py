@@ -7,7 +7,9 @@ the query fragments to the workers. The workers are started with their engine op
 Placement mirrors the Flink setup: NES workers run on the compute nodes only (where Flink runs its taskmanagers).
 The NES source operators run on the worker next to the source node and read the Rust TCP sources there; the NES sink
 runs on the worker next to the sink node and writes to the Rust TCP sink there. NES places all other operators with
-its own placement, bounded by `max_operators` per worker. Without placement_method that is NES's default (an ILP that
+its own placement, bounded by `max_operators` per worker. NES does not count sources and sinks towards that bound, Flink
+counts every task towards its slots; so that the same `slots` value means the same per-node capacity, every source the
+query reads and the sink take one of a worker's `max_operators` (see build_setup). Without placement_method that is NES's default (an ILP that
 minimizes the operators' distance to the sources); placement_method TOP_DOWN / BOTTOM_UP selects the same BFS-layered greedy
 placement as FlinkE2C (NES optimizer.placement_strategy BFS_TOP_DOWN / BFS_BOTTOM_UP).
 """
@@ -15,6 +17,7 @@ placement as FlinkE2C (NES optimizer.placement_strategy BFS_TOP_DOWN / BFS_BOTTO
 from __future__ import annotations
 
 import copy
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -140,6 +143,7 @@ def build_setup(
     max_operators: int,
     placement_method: str = "",
     source_attachment: Optional[dict[str, str]] = None,
+    source_hosts: Optional[dict[str, str]] = None,
     queries_dir: Path = NES_OSS_QUERIES_DIR,
     sink_port: int = NES_OSS_SINK_PORT,
 ) -> str:
@@ -149,7 +153,8 @@ def build_setup(
     workers: compute node id -> overlay address; src/snk: (node id, overlay address) of the source and sink nodes.
     source_attachment: logical source (bids, auctions, persons) -> the worker its stream enters the topology at (the
     topology's `streams` on the source node's edges, see source_attachment()); the others go to the first worker that the
-    source node sends to. The data generators stay on the source node either way.
+    source node sends to. source_hosts: logical source -> address of the source node whose generator produces it (a
+    topology can have several source nodes); the others read from the src node.
     """
     worker_ids = list(workers)
     if not worker_ids:
@@ -167,7 +172,7 @@ def build_setup(
     for source in setup["physical"]:
         source = copy.deepcopy(source)
         source["host"] = grpc_address(workers[attachment.get(source["logical"], source_worker)])
-        source["source_config"]["socket_host"] = src_address
+        source["source_config"]["socket_host"] = (source_hosts or {}).get(source["logical"], src_address)
         physical.append(source)
 
     sinks = []
@@ -177,13 +182,22 @@ def build_setup(
         sink["config"] = {"socket_host": snk_address, "socket_port": sink_port}
         sinks.append(sink)
 
+    # Sources and sinks are pinned and do not count towards NES's max_operators, but in Flink every task (sources and
+    # sink included) takes a slot. So that `slots` means the same capacity in both systems, each source the query reads
+    # and each sink take one of their worker's max_operators.
+    pinned = {worker_id: 0 for worker_id in worker_ids}
+    for source in physical:
+        if source["logical"] in query_sources(query_file["query"], [l["name"] for l in setup["logical"]]):
+            pinned[_worker_of(workers, source["host"])] += 1
+    pinned[sink_worker] += len(sinks)
+
     links = _downstream_links(edges, worker_ids, source_worker, sink_worker)
     worker_entries = []
     for worker_id in worker_ids:
         entry = {
             "host": grpc_address(workers[worker_id]),
             "data_address": f"{workers[worker_id]}:{NES_OSS_DATA_PORT}",
-            "max_operators": max_operators,
+            "max_operators": max(0, max_operators - pinned[worker_id]),
         }
         if links[worker_id]:
             entry["downstream"] = [grpc_address(workers[w]) for w in links[worker_id]]
@@ -200,6 +214,18 @@ def build_setup(
     if strategy is not None:
         result["optimizer"] = {"placement_strategy": strategy}
     return yaml.safe_dump(result, sort_keys=False, width=1000)
+
+
+def query_sources(query: str, logical_sources: list[str]) -> set[str]:
+    """The logical sources a NES SQL query reads (`FROM <name>` or `JOIN <name>`)."""
+    return {
+        name for name in logical_sources
+        if re.search(rf"\b(FROM|JOIN)\s+{re.escape(name)}\b", query, flags=re.IGNORECASE)
+    }
+
+
+def _worker_of(workers: dict[str, str], host: str) -> str:
+    return next(worker_id for worker_id, address in workers.items() if grpc_address(address) == host)
 
 
 def implicit_all_to_all_edges(raw_nodes: list[dict]) -> list[tuple[str, str]]:
@@ -221,16 +247,18 @@ def implicit_all_to_all_edges(raw_nodes: list[dict]) -> list[tuple[str, str]]:
     return edges
 
 
-def source_attachment(raw_edges: list[dict], src_id: str, worker_ids: list[str]) -> dict[str, str]:
-    """Logical source -> worker, from the topology's edges from the source node that list `streams`, e.g.
-    {"source": "src", "target": "N4", "streams": ["auctions"]}. Edges without `streams` attach nothing explicitly."""
+def source_attachment(raw_edges: list[dict], src_ids, worker_ids: list[str]) -> dict[str, str]:
+    """Logical source -> worker, from the topology's edges from the source node(s) (an id or a list of ids) that list
+    `streams`, e.g. {"source": "src_auctions", "target": "N4", "streams": ["auctions"]}. Edges without `streams` attach
+    nothing explicitly."""
+    src_ids = [src_ids] if isinstance(src_ids, str) else list(src_ids)
     attachment: dict[str, str] = {}
     for edge in raw_edges:
-        if edge.get("source") != src_id or not edge.get("streams"):
+        if edge.get("source") not in src_ids or not edge.get("streams"):
             continue
         target = edge.get("target")
         if target not in worker_ids:
-            raise ValueError(f"source edge {src_id} -> {target} with streams must end at a compute node")
+            raise ValueError(f"source edge {edge.get('source')} -> {target} with streams must end at a compute node")
         for stream in edge["streams"]:
             if stream in attachment and attachment[stream] != target:
                 raise ValueError(f"stream {stream!r} is attached to both {attachment[stream]} and {target}")

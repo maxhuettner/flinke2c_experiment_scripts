@@ -2,7 +2,7 @@
 #
 # Usage:
 #   sim experiment \
-#     -f config/topologies/edge-to-cloud.json \
+#     -f config/topologies/edge-to-cloud-unsplit.json \
 #     -e exp_management/experiments.example.yml \
 #     -o results/
 #
@@ -76,42 +76,42 @@ experiments:
     query: q1_nes
     source_schema: nes
     placement_method: TOP_DOWN
-    graphml_file: edge-to-cloud.graphml
+    graphml_file: edge-to-cloud-unsplit.graphml
 
   - name: flinke2c_bu_q1_nes_e2c
     system: flink
     query: q1_nes
     source_schema: nes
     placement_method: BOTTOM_UP
-    graphml_file: edge-to-cloud.graphml
+    graphml_file: edge-to-cloud-unsplit.graphml
 
   - name: flinke2c_td_q4_nes_e2c
     system: flink
     query: q4_nes
     source_schema: nes
     placement_method: TOP_DOWN
-    graphml_file: edge-to-cloud.graphml
+    graphml_file: edge-to-cloud-unsplit.graphml
 
   - name: flinke2c_bu_q4_nes_e2c
     system: flink
     query: q4_nes
     source_schema: nes
     placement_method: BOTTOM_UP
-    graphml_file: edge-to-cloud.graphml
+    graphml_file: edge-to-cloud-unsplit.graphml
 
   - name: flinke2c_td_q5_nes_e2c
     system: flink
     query: q5_nes
     source_schema: nes
     placement_method: TOP_DOWN
-    graphml_file: edge-to-cloud.graphml
+    graphml_file: edge-to-cloud-unsplit.graphml
 
   - name: flinke2c_bu_q5_nes_e2c
     system: flink
     query: q5_nes
     source_schema: nes
     placement_method: BOTTOM_UP
-    graphml_file: edge-to-cloud.graphml
+    graphml_file: edge-to-cloud-unsplit.graphml
 
 # Experiments for edge-to-cloud topology with NES schema, with explicit task slot counts for q4 and q5.
 
@@ -133,7 +133,7 @@ experiments:
   #   source_schema: nes
   #   placement_method: TOP_DOWN
   #   num_task_slots: 8
-  #   graphml_file: edge-to-cloud.graphml
+  #   graphml_file: edge-to-cloud-unsplit.graphml
 
   # - name: flinke2c_bu_q4_nes_8_e2c
   #   system: flink
@@ -141,7 +141,7 @@ experiments:
   #   source_schema: nes
   #   placement_method: BOTTOM_UP
   #   num_task_slots: 8
-  #   graphml_file: edge-to-cloud.graphml
+  #   graphml_file: edge-to-cloud-unsplit.graphml
 
   # - name: flinke2c_td_q5_nes_10_e2c
   #   system: flink
@@ -149,7 +149,7 @@ experiments:
   #   source_schema: nes
   #   placement_method: TOP_DOWN
   #   num_task_slots: 10
-  #   graphml_file: edge-to-cloud.graphml
+  #   graphml_file: edge-to-cloud-unsplit.graphml
 
   # - name: flinke2c_bu_q5_nes_10_e2c
   #   system: flink
@@ -157,4 +157,4 @@ experiments:
   #   source_schema: nes
   #   placement_method: BOTTOM_UP
   #   num_task_slots: 10
-  #   graphml_file: edge-to-cloud.graphml
+  #   graphml_file: edge-to-cloud-unsplit.graphml

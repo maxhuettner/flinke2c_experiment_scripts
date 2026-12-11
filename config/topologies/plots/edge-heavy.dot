@@ -10,7 +10,9 @@ digraph topology {
   "N4" [label="N4\nzs03\ncpu 40%\n10.10.0.14", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
   "N5" [label="N5\nzs04\ncpu 30%\n10.10.0.15", shape=box, style="rounded,filled", penwidth=1, fillcolor="#d1fae5"];
   "src" [label="src\nzs05\n10.10.0.16", shape=invhouse, style="filled", penwidth=2, fillcolor="#d1fae5"];
-  "src" -> "N5" [];
+  "src_auctions" [label="src_auctions\nzs06\n10.10.0.17", shape=invhouse, style="filled", penwidth=2, fillcolor="#d1fae5"];
+  "src" -> "N5" [label="bids, persons", color="#b45309", fontcolor="#b45309", penwidth=2];
+  "src_auctions" -> "N4" [label="auctions", color="#b45309", fontcolor="#b45309", penwidth=2];
   "N5" -> "N4" [label="500 Mbit/s"];
   "N4" -> "N2" [label="1000 Mbit/s"];
   "N4" -> "N3" [label="1000 Mbit/s"];

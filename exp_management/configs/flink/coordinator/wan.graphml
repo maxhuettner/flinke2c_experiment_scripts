@@ -7,11 +7,19 @@
     <key id="compute" for="node" attr.name="computeCapability" attr.type="double"/>
     <key id="memory"  for="node" attr.name="memoryCapability"  attr.type="double"/>
     <key id="slots"   for="node" attr.name="slots"             attr.type="int"/>
+    <key id="streams" for="node" attr.name="streams"           attr.type="string"/>
 
     <graph id="processing-topology" edgedefault="directed">
         <node id="src">
             <data key="type">source</data>
             <data key="id">Source1</data>
+            <data key="streams">bids,persons</data>
+        </node>
+
+        <node id="src_auctions">
+            <data key="type">source</data>
+            <data key="id">Source2</data>
+            <data key="streams">auctions</data>
         </node>
 
         <node id="N1">
@@ -140,6 +148,7 @@
         </node>
 
         <edge id="src_N5" source="src" target="N5"/>
+        <edge id="src_auctions_N4" source="src_auctions" target="N4"/>
         <edge id="N5_N4" source="N5" target="N4"/>
         <edge id="N5_N3" source="N5" target="N3"/>
         <edge id="N4_N2" source="N4" target="N2"/>

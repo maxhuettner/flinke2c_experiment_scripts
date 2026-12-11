@@ -68,7 +68,7 @@ def make_topology(workers: int, degree: int, seed: int) -> dict:
 
 def e2c_topology() -> dict:
     """network_sim's edge-to-cloud topology (workers N1..N5 -> 0..4): source on N5, sink on N2."""
-    topo = json.loads((NETWORK_SIM / "config/topologies/edge-to-cloud.json").read_text())
+    topo = json.loads((NETWORK_SIM / "config/topologies/edge-to-cloud-unsplit.json").read_text())
     ids = {f"N{i}": i - 1 for i in range(1, 6)}
     edges = sorted((ids[e["source"]], ids[e["target"]]) for e in topo["edges"] if e["source"] in ids and e["target"] in ids)
     return {"workers": list(range(5)), "edges": edges, "edge_tier": [ids["N5"]], "sink_worker": ids["N2"]}

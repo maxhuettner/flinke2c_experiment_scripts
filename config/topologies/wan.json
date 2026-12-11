@@ -1,10 +1,17 @@
 {
-  "short_name": "wan_unsplit",
+  "short_name": "wan",
   "nodes": [
     {
       "id": "src",
       "address": "10.10.0.10",
       "on-prem-id": "zs06",
+      "location": "on-prem",
+      "node_type": "source"
+    },
+    {
+      "id": "src_auctions",
+      "address": "10.10.0.11",
+      "on-prem-id": "zs07",
       "location": "on-prem",
       "node_type": "source"
     },
@@ -47,7 +54,6 @@
       "location": "on-prem",
       "speed": "40"
     },
-
     {
       "id": "N6",
       "address": "10.20.0.11",
@@ -83,7 +89,6 @@
       "node_type": "compute",
       "location": "eu-west-3"
     },
-
     {
       "id": "N11",
       "address": "10.30.0.11",
@@ -124,7 +129,6 @@
       "location": "us-east-1",
       "network_type": "all-to-all"
     },
-
     {
       "id": "snk",
       "address": "10.30.0.10",
@@ -137,7 +141,13 @@
   "edges": [
     {
       "source": "src",
-      "target": "N5"
+      "target": "N5",
+      "streams": ["bids", "persons"]
+    },
+    {
+      "source": "src_auctions",
+      "target": "N4",
+      "streams": ["auctions"]
     },
     {
       "source": "N5",

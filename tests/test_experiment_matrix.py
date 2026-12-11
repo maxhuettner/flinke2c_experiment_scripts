@@ -53,8 +53,8 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(placement_label(next(e for e in exps if e.name == "flink_q1_e2c")), "DEFAULT")
 
     def test_short_names(self):
-        self.assertEqual(topology_short_name(str(TOPOS / "wan-split.json")), "wan")
-        self.assertEqual(topology_short_name(str(TOPOS / "edge-heavy.json")), "eh")
+        self.assertEqual(topology_short_name(str(TOPOS / "wan.json")), "wan")
+        self.assertEqual(topology_short_name(str(TOPOS / "edge-heavy-unsplit.json")), "eh_unsplit")
         self.assertEqual(topology_short_name(str(TOPOS / "1.json")), "1")
 
 
@@ -68,14 +68,14 @@ class DeployedTopologyTests(unittest.TestCase):
         self.patch.stop()
 
     def test_unsplit_runs_on_split_deployment_but_not_vice_versa(self):
-        sim._record_deployed_topology(str(TOPOS / "wan-split.json"))
-        self.assertEqual(sim._resolve_topology(None), str(TOPOS / "wan-split.json"))
-        self.assertEqual(sim._resolve_topology(str(TOPOS / "wan.json")), str(TOPOS / "wan.json"))
-        with self.assertRaises(click.ClickException):
-            sim._resolve_topology(str(TOPOS / "edge-to-cloud.json"))
         sim._record_deployed_topology(str(TOPOS / "wan.json"))
-        problems = sim._deployment_mismatches(str(TOPOS / "wan-split.json"))
-        self.assertEqual(problems, ["link src - N4 is not deployed"])
+        self.assertEqual(sim._resolve_topology(None), str(TOPOS / "wan.json"))
+        self.assertEqual(sim._resolve_topology(str(TOPOS / "wan-unsplit.json")), str(TOPOS / "wan-unsplit.json"))
+        with self.assertRaises(click.ClickException):
+            sim._resolve_topology(str(TOPOS / "edge-to-cloud-unsplit.json"))
+        sim._record_deployed_topology(str(TOPOS / "wan-unsplit.json"))
+        problems = sim._deployment_mismatches(str(TOPOS / "wan.json"))
+        self.assertEqual(problems, ["node src_auctions is not deployed", "link src_auctions - N4 is not deployed"])
 
     def test_without_record(self):
         with self.assertRaises(click.ClickException):
@@ -87,16 +87,16 @@ class DeployedTopologyTests(unittest.TestCase):
 
     def test_destroy_uses_the_deployed_topology(self):
         source = self.tmp / "e2c.json"
-        source.write_text((TOPOS / "edge-to-cloud-split.json").read_text())
+        source.write_text((TOPOS / "edge-to-cloud.json").read_text())
         sim._record_deployed_topology(str(source))
         self.assertEqual(sim._destroy_topology(None), str(source))
         with self.assertRaises(click.ClickException):
-            sim._destroy_topology(str(TOPOS / "wan.json"))
+            sim._destroy_topology(str(TOPOS / "wan-unsplit.json"))
         # The source file changed or is gone: fall back to the copy 'sim setup' recorded.
         source.unlink()
         self.assertEqual(sim._destroy_topology(None), str(sim.DEPLOYED_TOPOLOGY))
         self.assertEqual(len(sim.load_topology(sim._destroy_topology(None)).nodes),
-                         len(sim.load_topology(str(TOPOS / "edge-to-cloud-split.json")).nodes))
+                         len(sim.load_topology(str(TOPOS / "edge-to-cloud.json")).nodes))
 
 
 if __name__ == "__main__":

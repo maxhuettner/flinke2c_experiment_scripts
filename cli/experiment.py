@@ -141,6 +141,63 @@ class NodeInfo:
     instance_type: str = "t3.micro"  # cloud instance type, from topology (for memory sizing)
 
 
+@dataclass
+class SourceHost:
+    """A source node that runs data generators: its node info, SSH connection and home directory."""
+    node: NodeInfo
+    conn: asyncssh.SSHClientConnection
+    home: str
+
+
+# The data generators: stream -> (TCP port, schema, parquet file). Flink's setup.sql and NES's setup.yaml read these ports.
+STREAMS: dict[str, tuple[int, str, str]] = {
+    "bids": (10000, "bid", "bid_events.parquet"),
+    "auctions": (10001, "auction", "auction_events.parquet"),
+    "persons": (10002, "person", "person_events.parquet"),
+}
+
+
+def stream_source_nodes(raw_edges: list[dict], source_ids: list[str], primary_id: str) -> dict[str, str]:
+    """Stream -> the source node whose generator produces it: the source node whose outgoing edge lists the stream in
+    `streams` (e.g. {"source": "src_auctions", "target": "N4", "streams": ["auctions"]}), else the primary source node.
+    A topology may give one stream to several edges of the same source node, but not to two source nodes."""
+    owner: dict[str, str] = {}
+    for edge in raw_edges:
+        if edge.get("source") not in source_ids:
+            continue
+        for stream in edge.get("streams") or []:
+            if stream not in STREAMS:
+                raise ValueError(f"unknown stream {stream!r} on edge {edge.get('source')} -> {edge.get('target')}")
+            if owner.get(stream, edge["source"]) != edge["source"]:
+                raise ValueError(f"stream {stream!r} comes from two source nodes: {owner[stream]} and {edge['source']}")
+            owner[stream] = edge["source"]
+    return {stream: owner.get(stream, primary_id) for stream in STREAMS}
+
+
+def _distinct_hosts(sources: dict[str, SourceHost]) -> list[SourceHost]:
+    """The source nodes of a stream -> source node map, each once, in stream order."""
+    seen: dict[str, SourceHost] = {}
+    for host in sources.values():
+        seen.setdefault(host.node.id, host)
+    return list(seen.values())
+
+
+def _rewrite_sql_tcp_source_hosts(sql_content: str, host_by_port: dict[int, str]) -> tuple[str, int]:
+    """Set the host of every tcp-source connector in the SQL to the source node of its port (see STREAMS)."""
+    pattern = re.compile(
+        r"('connector'\s*=\s*'tcp-source'\s*,\s*'host'\s*=\s*')[^']+('\s*,\s*'port'\s*=\s*'(\d+)')",
+        flags=re.IGNORECASE,
+    )
+
+    def host_for(match: re.Match) -> str:
+        port = int(match.group(3))
+        if port not in host_by_port:
+            raise ValueError(f"tcp-source port {port} in the SQL is not a known stream port {sorted(host_by_port)}")
+        return f"{match.group(1)}{host_by_port[port]}{match.group(2)}"
+
+    return pattern.subn(host_for, sql_content)
+
+
 # Total RAM (MiB) of the EC2 instance types used in config/topologies/*.json.
 AWS_INSTANCE_MEMORY_MB: dict[str, int] = {
     "t3.micro": 1024,
@@ -296,7 +353,7 @@ def select_experiments(
 
 
 def topology_short_name(topology_file: str) -> str:
-    """Suffix of generated experiment names: the topology's `short_name` (e.g. e2c, wans), else its file stem."""
+    """Suffix of generated experiment names: the topology's `short_name` (e.g. e2c, e2c_unsplit), else its file stem."""
     with open(topology_file) as f:
         raw = _json.load(f)
     return str(raw.get("short_name") or Path(topology_file).stem)
@@ -1200,6 +1257,58 @@ async def _wait_flink_job_terminal(
     raise TimeoutError(
         f"Timed out after {timeout:.0f}s waiting for Flink job {job_id} to reach FINISHED"
     )
+
+
+async def _flink_job_placement(
+    snk_conn: asyncssh.SSHClientConnection,
+    job_id: str,
+    node_ids: dict[str, str],
+    timeout: float = 60.0,
+) -> dict:
+    """Where each task of a running Flink job runs, from the JobManager REST API: for every job vertex, the
+    TaskManager host of each subtask (and its topology node id). The job is RUNNING before its tasks are deployed
+    (REST then reports "(unassigned)"), so this polls until every subtask has a TaskManager or the timeout passes.
+    Best effort: errors are returned in the result instead of failing the repetition."""
+    deadline = time.monotonic() + timeout
+    while True:
+        placement = await _flink_job_placement_once(snk_conn, job_id, node_ids)
+        unassigned = "error" not in placement and any(
+            h["host"] in ("", "(unassigned)") for t in placement["tasks"] for h in t["taskmanagers"])
+        if not unassigned or time.monotonic() >= deadline:
+            return placement
+        await asyncio.sleep(1)
+
+
+async def _flink_job_placement_once(
+    snk_conn: asyncssh.SSHClientConnection,
+    job_id: str,
+    node_ids: dict[str, str],
+) -> dict:
+    async def get(path: str) -> Any:
+        result = await snk_conn.run(f"curl -fsS http://127.0.0.1:8081{path}", check=False)
+        if result.exit_status != 0:
+            raise RuntimeError(f"GET {path} failed: {(result.stderr or '').strip()}")
+        return _json.loads(result.stdout or "{}")
+
+    placement: dict = {"job_id": job_id, "tasks": []}
+    try:
+        job = await get(f"/jobs/{job_id}")
+        for vertex in job.get("vertices", []):
+            tms = await get(f"/jobs/{job_id}/vertices/{vertex['id']}/taskmanagers")
+            hosts = []
+            for tm in tms.get("taskmanagers", []):
+                endpoint = str(tm.get("endpoint") or tm.get("host") or "")
+                host = endpoint.rsplit(":", 1)[0] if ":" in endpoint else endpoint
+                # AWS TaskManagers report their hostname, e.g. ip-10-20-0-13.ec2.internal for 10.20.0.13.
+                ec2 = re.match(r"ip-(\d+)-(\d+)-(\d+)-(\d+)\b", host)
+                address = ".".join(ec2.groups()) if ec2 else host
+                hosts.append({"host": host, "node": node_ids.get(address, ""),
+                              "taskmanager_id": tm.get("taskmanager-id", "")})
+            placement["tasks"].append({"name": vertex.get("name", ""), "vertex_id": vertex["id"],
+                                       "parallelism": vertex.get("parallelism"), "taskmanagers": hosts})
+    except Exception as exc:  # noqa: BLE001 - recording the placement must not break a run
+        placement["error"] = str(exc)
+    return placement
 
 
 async def _wait_flink_job_running(
@@ -2247,10 +2356,12 @@ async def _run_flink_repetition(
     combined_sql: str,
     lib_jars: list[Path],
     topology_name: str,
+    node_ids: Optional[dict[str, str]] = None,
+    placements: Optional[dict[int, dict]] = None,
 ) -> None:
     """Submit the SQL query and wait for sink completion and Flink job finish.
     Other containers are already running for the whole experiment; only the
-    sql-client is started here."""
+    sql-client is started here. The task placement of the job is stored in placements[rep]."""
     rep_start = int(time.time())
     print(f"\n--- Repetition {rep}/{total_reps} ---")
     sql_name = f"flink-sql-{exp.name}-r{rep}-{rep_start}"
@@ -2302,6 +2413,15 @@ async def _run_flink_repetition(
 
     # Wait for completion
     job_id = await _wait_flink_job_running(snk_conn, existing_job_ids)
+    if placements is not None:
+        placement = await _flink_job_placement(snk_conn, job_id, node_ids or {})
+        placements[rep] = placement
+        if "error" in placement:
+            print(f"  Could not record the task placement: {placement['error']}")
+        else:
+            print("  Placement: " + "; ".join(
+                f"{t['name']} -> {','.join(h['node'] or h['host'] for h in t['taskmanagers'])}"
+                for t in placement["tasks"]))
     print(f"  Waiting for repetition to finish ('{DONE_SIGNAL}')...")
     sink_task = asyncio.create_task(_wait_sink_done(snk_conn, sink_name, since=rep_start))
     job_task = asyncio.create_task(_wait_flink_job_terminal(snk_conn, job_id))
@@ -2355,6 +2475,7 @@ async def _run_flink_experiment(
     snk_conn: asyncssh.SSHClientConnection,
     snk_home: str,
     snk: NodeInfo,
+    sources: dict[str, SourceHost],
     worker_nodes: list[NodeInfo],
     worker_conns: dict[str, asyncssh.SSHClientConnection],
     worker_homes: dict[str, str],
@@ -2390,13 +2511,18 @@ async def _run_flink_experiment(
     if setup_sql_path.exists():
         combined_sql += setup_sql_path.read_text() + "\n"
     combined_sql += query_sql_path.read_text()
-    combined_sql, src_rewrites, snk_rewrites = _rewrite_sql_tcp_hosts(
+    combined_sql, _, snk_rewrites = _rewrite_sql_tcp_hosts(
         combined_sql, source_host=src.address, sink_host=snk.address
+    )
+    combined_sql, src_rewrites = _rewrite_sql_tcp_source_hosts(
+        combined_sql, {port: sources[stream].node.address for stream, (port, _, _) in STREAMS.items()}
     )
     if src_rewrites or snk_rewrites:
         print(
             "  Rewrote SQL TCP connector hosts "
-            f"(sources={src_rewrites} -> {src.address}, sinks={snk_rewrites} -> {snk.address})"
+            f"(sources={src_rewrites} -> "
+            + ", ".join(f"{stream} {host.node.address}" for stream, host in sources.items())
+            + f", sinks={snk_rewrites} -> {snk.address})"
         )
 
     # Resolve graphml: explicit graphml_file > topology-stem static file > dynamic
@@ -2450,7 +2576,8 @@ async def _run_flink_experiment(
 
     # Kill all containers on each node (dedicated experiment nodes).
     _kill_all = "docker ps -aq | xargs -r docker rm -f 2>/dev/null || true"
-    await _run(src_conn, _kill_all, check=False)
+    for host in _distinct_hosts(sources):
+        await _run(host.conn, _kill_all, check=False)
     await _run(snk_conn, _kill_all, check=False)
     for wn in worker_nodes:
         await _run(worker_conns[wn.id], _kill_all, check=False)
@@ -2458,7 +2585,7 @@ async def _run_flink_experiment(
     # Clear log contents before starting (sudo needed: container writes as root)
     print("  Clearing remote logs...")
     clear_jobs = [
-        _clear_remote_path(src_conn, f"{src_home}/logs/"),
+        *(_clear_remote_path(h.conn, f"{h.home}/logs/") for h in _distinct_hosts(sources)),
         _clear_remote_path(snk_conn, f"{snk_home}/logs/"),
     ]
     clear_jobs.extend(
@@ -2467,7 +2594,7 @@ async def _run_flink_experiment(
     )
     await asyncio.gather(*clear_jobs)
     verify_jobs = [
-        _assert_remote_dir_empty(src_conn, f"{src_home}/logs/"),
+        *(_assert_remote_dir_empty(h.conn, f"{h.home}/logs/") for h in _distinct_hosts(sources)),
         _assert_remote_dir_empty(snk_conn, f"{snk_home}/logs/"),
     ]
     verify_jobs.extend(
@@ -2480,6 +2607,7 @@ async def _run_flink_experiment(
 
     download_logs = True
     retryable_failure = False
+    placements: dict[int, dict] = {}
     try:
         # Upload Flink configs once
         print("  Uploading Flink configs...")
@@ -2497,49 +2625,24 @@ async def _run_flink_experiment(
                 f"{snk_home}/flinke2c-conf/{graphml_filename}",
             )
 
-        # Start all containers (they stay up for every repetition)
-        print("  Starting bid source...")
-        await _run(src_conn, " ".join(filter(None, [
-            "docker run --privileged -d -i --init --network=host",
-            f"--name {bid_name}",
-            f"-v {src_home}/logs/bids:/opt/tcp/logs",
-            f"-v {src_home}/data:/data:ro",
-            TCP_IMAGE,
-            "source /data/bid_events.parquet",
-            f"--address 0.0.0.0:10000 {system_flag} --schema bid --exp-name {exp.name}",
-            start_with_rep_arg,
-            latency_arg,
-            bid_extra,
-        ])).strip())
-        await _assert_running(src_conn, bid_name)
-
-        print("  Starting auction source...")
-        await _run(src_conn, " ".join(filter(None, [
-            "docker run --privileged -d -i --init --network=host",
-            f"--name {auction_name}",
-            f"-v {src_home}/logs/auctions:/opt/tcp/logs",
-            f"-v {src_home}/data:/data:ro",
-            TCP_IMAGE,
-            "source /data/auction_events.parquet",
-            f"--address 0.0.0.0:10001 {system_flag} --schema auction --exp-name {exp.name}",
-            start_with_rep_arg,
-            latency_arg,
-        ])))
-        await _assert_running(src_conn, auction_name)
-
-        print("  Starting person source...")
-        await _run(src_conn, " ".join(filter(None, [
-            "docker run --privileged -d -i --init --network=host",
-            f"--name {person_name}",
-            f"-v {src_home}/logs/persons:/opt/tcp/logs",
-            f"-v {src_home}/data:/data:ro",
-            TCP_IMAGE,
-            "source /data/person_events.parquet",
-            f"--address 0.0.0.0:10002 {system_flag} --schema person --exp-name {exp.name}",
-            start_with_rep_arg,
-            latency_arg,
-        ])))
-        await _assert_running(src_conn, person_name)
+        # Start all containers (they stay up for every repetition). Each generator runs on its stream's source node.
+        generator_names = {"bids": bid_name, "auctions": auction_name, "persons": person_name}
+        for stream, (port, schema, data_file) in STREAMS.items():
+            host = sources[stream]
+            print(f"  Starting {schema} source on {host.node.id}...")
+            await _run(host.conn, " ".join(filter(None, [
+                "docker run --privileged -d -i --init --network=host",
+                f"--name {generator_names[stream]}",
+                f"-v {host.home}/logs/{stream}:/opt/tcp/logs",
+                f"-v {host.home}/data:/data:ro",
+                TCP_IMAGE,
+                f"source /data/{data_file}",
+                f"--address 0.0.0.0:{port} {system_flag} --schema {schema} --exp-name {exp.name}",
+                start_with_rep_arg,
+                latency_arg,
+                bid_extra if stream == "bids" else "",
+            ])).strip())
+            await _assert_running(host.conn, generator_names[stream])
 
         print("  Starting sink...")
         await _run(snk_conn, " ".join(filter(None, [
@@ -2593,14 +2696,10 @@ async def _run_flink_experiment(
 
         # Wait for sources to finish loading and for the cluster to form
         print(f"  Waiting for TCP sources to report ready ('{READY_SIGNAL}')...")
-        await asyncio.gather(
-            _poll_for_pattern(src_conn, bid_name, READY_SIGNAL,
-                              timeout=READY_TIMEOUT, label=bid_name),
-            _poll_for_pattern(src_conn, auction_name, READY_SIGNAL,
-                              timeout=READY_TIMEOUT, label=auction_name),
-            _poll_for_pattern(src_conn, person_name, READY_SIGNAL,
-                              timeout=READY_TIMEOUT, label=person_name),
-        )
+        await asyncio.gather(*(
+            _poll_for_pattern(sources[stream].conn, name, READY_SIGNAL, timeout=READY_TIMEOUT, label=name)
+            for stream, name in generator_names.items()
+        ))
         print("  Sources are ready.")
         print(f"  Waiting for Flink REST to report {len(worker_nodes)} taskmanager(s)...")
         await _wait_flink_taskmanagers_ready(
@@ -2623,6 +2722,8 @@ async def _run_flink_experiment(
                 combined_sql=combined_sql,
                 lib_jars=lib_jars,
                 topology_name=topology_name,
+                node_ids={wn.address: wn.id for wn in worker_nodes},
+                placements=placements,
             )
     except FlinkJobRetryableError:
         retryable_failure = True
@@ -2630,7 +2731,11 @@ async def _run_flink_experiment(
     finally:
         print("  Stopping containers...")
         # TCP streaming containers: send 'q', wait 5 s, then force-remove
-        await _graceful_stop_tcp(src_conn, [bid_name, auction_name, person_name])
+        stream_names = {"bids": bid_name, "auctions": auction_name, "persons": person_name}
+        for host in _distinct_hosts(sources):
+            await _graceful_stop_tcp(
+                host.conn, [n for st, n in stream_names.items() if sources[st].node.id == host.node.id]
+            )
         await _graceful_stop_tcp(snk_conn, [sink_name])
         # Flink containers: regular stop
         await _stop_containers(snk_conn, [jm_name])
@@ -2651,13 +2756,13 @@ async def _run_flink_experiment(
             # Always download logs, even if a repetition failed.
             print("\n  Preprocessing remote latency logs before download...")
             await asyncio.gather(
-                _run_remote_latency_preprocessing(
-                    src_conn,
-                    node_label=src.id,
-                    node_home=src_home,
-                    remote_logs=f"{src_home}/logs",
-                    remote_user=src.user,
-                ),
+                *(_run_remote_latency_preprocessing(
+                    h.conn,
+                    node_label=h.node.id,
+                    node_home=h.home,
+                    remote_logs=f"{h.home}/logs",
+                    remote_user=h.node.user,
+                ) for h in _distinct_hosts(sources)),
                 _run_remote_latency_preprocessing(
                     snk_conn,
                     node_label=snk.id,
@@ -2671,9 +2776,24 @@ async def _run_flink_experiment(
             if download_target.exists():
                 shutil.rmtree(download_target)
             download_target.mkdir(parents=True, exist_ok=True)
-            await _download_logs(src_conn, f"{src_home}/logs", download_target / src.id)
+            # All generators' logs go to <exp>/<primary source node>/<stream>/, also from other source nodes.
+            for h in _distinct_hosts(sources):
+                await _download_logs(h.conn, f"{h.home}/logs", download_target / src.id)
             await _download_logs(snk_conn, f"{snk_home}/logs", download_target / snk.id)
             print(f"  Logs saved to {download_target}")
+        _write_flink_placements(download_target, exp.name, placements)
+
+
+def _write_flink_placements(target: Path, exp_name: str, placements: dict[int, dict]) -> None:
+    """Write the recorded task placement of each repetition to <target>/placement/placement_<exp>_<rep>.json (rep
+    counted from 0, like the other result files)."""
+    if not placements:
+        return
+    out = target / "placement"
+    out.mkdir(parents=True, exist_ok=True)
+    for rep, placement in sorted(placements.items()):
+        (out / f"placement_{exp_name}_{rep - 1}.json").write_text(_json.dumps(placement, indent=2) + "\n")
+    print(f"  Task placements saved to {out}")
 
 
 async def _run_flink_profile_query(
@@ -3540,6 +3660,7 @@ async def _run_nes_oss_experiment(
     snk: NodeInfo,
     snk_conn: asyncssh.SSHClientConnection,
     snk_home: str,
+    sources: dict[str, SourceHost],
     worker_nodes: list[NodeInfo],
     worker_conns: dict[str, asyncssh.SSHClientConnection],
     worker_homes: dict[str, str],
@@ -3567,7 +3688,8 @@ async def _run_nes_oss_experiment(
 
     with open(topology_file) as f:
         raw_topology = _json.load(f)
-    source_attachment = nes_oss.source_attachment(raw_topology.get("edges", []), src.id, [wn.id for wn in worker_nodes])
+    source_ids = sorted({h.node.id for h in sources.values()})
+    source_attachment = nes_oss.source_attachment(raw_topology.get("edges", []), source_ids, [wn.id for wn in worker_nodes])
     # Explicit edges plus the (ordered) edges of all-to-all groups, e.g. the us-east-1 nodes of the wan topology.
     nes_edges = _load_explicit_topology_edges(topology_file)
     nes_edges += [e for e in nes_oss.implicit_all_to_all_edges(raw_topology.get("nodes", [])) if e not in nes_edges]
@@ -3580,11 +3702,13 @@ async def _run_nes_oss_experiment(
         max_operators=max_operators,
         placement_method=exp.placement_method,
         source_attachment=source_attachment,
+        source_hosts={stream: host.node.address for stream, host in sources.items()},
     )
     if source_attachment:
         print(f"  Source attachment: {', '.join(f'{s} -> {w}' for s, w in sorted(source_attachment.items()))}")
     print(
-        f"  NES workers: {worker_threads} thread(s), max_operators {max_operators} per worker, "
+        f"  NES workers: {worker_threads} thread(s), max_operators {max_operators} per worker "
+        f"(minus the sources and the sink NES pins there), "
         f"placement {nes_oss.placement_strategy(exp.placement_method) or 'ILP (NES default)'}"
     )
 
@@ -3593,6 +3717,7 @@ async def _run_nes_oss_experiment(
     auc_name = f"tcp-auction-{exp_id}"
     person_name = f"tcp-person-{exp_id}"
     sink_name = f"tcp-sink-{exp_id}"
+    generator_names = {"bids": bid_name, "auctions": auc_name, "persons": person_name}
     wn_names = {wn.id: f"nes-oss-worker-{wn.id}-{exp_id}" for wn in worker_nodes}
     start_with_rep_arg = f"--start-with-rep {start_with_rep}" if start_with_rep is not None else ""
     latency_arg = "--latency" if latency else ""
@@ -3601,19 +3726,19 @@ async def _run_nes_oss_experiment(
 
     _kill_all = "docker ps -aq | xargs -r docker rm -f 2>/dev/null || true"
     await asyncio.gather(
-        _run(src_conn, _kill_all, check=False),
+        *(_run(h.conn, _kill_all, check=False) for h in _distinct_hosts(sources)),
         _run(snk_conn, _kill_all, check=False),
         *(_run(worker_conns[wn.id], _kill_all, check=False) for wn in worker_nodes),
     )
 
     print("  Clearing remote logs...")
     await asyncio.gather(
-        _clear_remote_path(src_conn, f"{src_home}/logs/"),
+        *(_clear_remote_path(h.conn, f"{h.home}/logs/") for h in _distinct_hosts(sources)),
         _clear_remote_path(snk_conn, f"{snk_home}/logs/"),
         *(_clear_remote_path(worker_conns[wn.id], f"{worker_homes[wn.id]}/logs/") for wn in worker_nodes),
     )
     await asyncio.gather(
-        _assert_remote_dir_empty(src_conn, f"{src_home}/logs/"),
+        *(_assert_remote_dir_empty(h.conn, f"{h.home}/logs/") for h in _distinct_hosts(sources)),
         _assert_remote_dir_empty(snk_conn, f"{snk_home}/logs/"),
     )
 
@@ -3626,17 +3751,14 @@ async def _run_nes_oss_experiment(
         await _upload_text(snk_conn, setup_yaml, f"{snk_home}/nes-oss/setup.yaml")
         await _upload_text(snk_conn, setup_yaml, f"{snk_home}/logs/nes-oss-setup.yaml")
 
-        for name, data_file, port, schema, extra in (
-            (bid_name, "bid_events.parquet", 10000, "bid", bid_extra),
-            (auc_name, "auction_events.parquet", 10001, "auction", ""),
-            (person_name, "person_events.parquet", 10002, "person", ""),
-        ):
-            print(f"  Starting {schema} source...")
-            await _run(src_conn, " ".join(filter(None, [
+        for stream, (port, schema, data_file) in STREAMS.items():
+            host, name, extra = sources[stream], generator_names[stream], (bid_extra if stream == "bids" else "")
+            print(f"  Starting {schema} source on {host.node.id}...")
+            await _run(host.conn, " ".join(filter(None, [
                 "docker run --privileged -d -i --init --network=host",
                 f"--name {name}",
-                f"-v {src_home}/logs/{schema}s:/opt/tcp/logs",
-                f"-v {src_home}/data:/data:ro",
+                f"-v {host.home}/logs/{stream}:/opt/tcp/logs",
+                f"-v {host.home}/data:/data:ro",
                 TCP_IMAGE,
                 f"source /data/{data_file}",
                 f"--address 0.0.0.0:{port} {system_flag} --schema {schema} --exp-name {exp.name}",
@@ -3644,7 +3766,7 @@ async def _run_nes_oss_experiment(
                 latency_arg,
                 extra,
             ])))
-            await _assert_running(src_conn, name)
+            await _assert_running(host.conn, name)
 
         print("  Starting sink...")
         await _run(snk_conn, " ".join(filter(None, [
@@ -3683,8 +3805,8 @@ async def _run_nes_oss_experiment(
 
         print(f"  Waiting for TCP sources to report ready ('{READY_SIGNAL}')...")
         await asyncio.gather(*(
-            _poll_for_pattern(src_conn, name, READY_SIGNAL, timeout=READY_TIMEOUT, label=name)
-            for name in (bid_name, auc_name, person_name)
+            _poll_for_pattern(sources[stream].conn, name, READY_SIGNAL, timeout=READY_TIMEOUT, label=name)
+            for stream, name in generator_names.items()
         ))
         print("  Sources are ready.")
 
@@ -3699,7 +3821,10 @@ async def _run_nes_oss_experiment(
             )
     finally:
         print("  Stopping containers...")
-        await _graceful_stop_tcp(src_conn, [bid_name, auc_name, person_name])
+        for h in _distinct_hosts(sources):
+            await _graceful_stop_tcp(
+                h.conn, [n for st, n in generator_names.items() if sources[st].node.id == h.node.id]
+            )
         await _graceful_stop_tcp(snk_conn, [sink_name])
         for wn in worker_nodes:
             await _run(
@@ -3712,9 +3837,9 @@ async def _run_nes_oss_experiment(
 
         print("\n  Preprocessing remote latency logs before download...")
         await asyncio.gather(
-            _run_remote_latency_preprocessing(
-                src_conn, node_label=src.id, node_home=src_home, remote_logs=f"{src_home}/logs", remote_user=src.user,
-            ),
+            *(_run_remote_latency_preprocessing(
+                h.conn, node_label=h.node.id, node_home=h.home, remote_logs=f"{h.home}/logs", remote_user=h.node.user,
+            ) for h in _distinct_hosts(sources)),
             _run_remote_latency_preprocessing(
                 snk_conn, node_label=snk.id, node_home=snk_home, remote_logs=f"{snk_home}/logs", remote_user=snk.user,
             ),
@@ -3724,7 +3849,9 @@ async def _run_nes_oss_experiment(
         if output_dir.exists():
             shutil.rmtree(output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
-        await _download_logs(src_conn, f"{src_home}/logs", output_dir / src.id)
+        # All generators' logs go to <exp>/<primary source node>/<stream>/, also from other source nodes.
+        for h in _distinct_hosts(sources):
+            await _download_logs(h.conn, f"{h.home}/logs", output_dir / src.id)
         await _download_logs(snk_conn, f"{snk_home}/logs", output_dir / snk.id)
         for wn in worker_nodes:
             await _download_logs(worker_conns[wn.id], f"{worker_homes[wn.id]}/logs", output_dir / wn.id)
@@ -3752,7 +3879,12 @@ async def run_experiments(
             "No node with node_type='source' found in topology. "
             "The source node runs the TCP sources, sink container, and Flink jobmanager."
         )
-    src = src_list[0]
+    # The primary source node ("src", else the first) runs every generator that no other source node's edges claim
+    # with `streams` (see stream_source_nodes).
+    src = next((n for n in src_list if n.id == "src"), src_list[0])
+    with open(topology_file) as f:
+        stream_nodes = stream_source_nodes(_json.load(f).get("edges", []), [n.id for n in src_list], src.id)
+    used_src_ids = sorted(set(stream_nodes.values()))
 
     sink_list = [n for n in nodes.values() if n.node_type == "sink"]
     if not sink_list:
@@ -3766,6 +3898,8 @@ async def run_experiments(
                     if n.node_type not in ("source", "sink")]
 
     print(f"Source / coordinator : {src.id}  ({src.host})")
+    if len(used_src_ids) > 1:
+        print("Generators           : " + ", ".join(f"{st} on {nid}" for st, nid in stream_nodes.items()))
     print(f"Sink node            : {snk.id}  ({snk.host})")
     print(f"Worker nodes         : {[n.id for n in worker_nodes]}")
 
@@ -3774,13 +3908,21 @@ async def run_experiments(
     src_conn = await _connect_node(src, key_path, passphrase)
     snk_conn = await _connect_node(snk, key_path, passphrase)
     worker_conns: dict[str, asyncssh.SSHClientConnection] = {}
+    extra_src_conns: dict[str, asyncssh.SSHClientConnection] = {}
 
     try:
+        for nid in used_src_ids:
+            if nid != src.id:
+                extra_src_conns[nid] = await _connect_node(nodes[nid], key_path, passphrase)
         for wn in worker_nodes:
             worker_conns[wn.id] = await _connect_node(wn, key_path, passphrase)
 
         # Resolve home directories for SFTP (~ is not expanded by SFTP protocol)
         src_home = await _get_home(src_conn)
+        source_hosts = {src.id: SourceHost(src, src_conn, src_home)}
+        for nid, conn in extra_src_conns.items():
+            source_hosts[nid] = SourceHost(nodes[nid], conn, await _get_home(conn))
+        sources = {stream: source_hosts[nid] for stream, nid in stream_nodes.items()}
         snk_home = await _get_home(snk_conn)
         worker_homes = {
             wn.id: await _get_home(worker_conns[wn.id]) for wn in worker_nodes
@@ -3788,11 +3930,11 @@ async def run_experiments(
 
         # One-time setup: directories and source data
         print("\nPreparing remote directories...")
-        await _ensure_remote_dir(src_conn, f"{src_home}/data")
-        await _ensure_remote_dir(src_conn, f"{src_home}/logs/bids")
-        await _ensure_remote_dir(src_conn, f"{src_home}/logs/auctions")
-        await _ensure_remote_dir(src_conn, f"{src_home}/logs/persons")
         await _ensure_remote_dir(src_conn, f"{src_home}/flinke2c-conf")
+        for host in source_hosts.values():
+            await _ensure_remote_dir(host.conn, f"{host.home}/data")
+        for stream, host in sources.items():
+            await _ensure_remote_dir(host.conn, f"{host.home}/logs/{stream}")
         await _ensure_remote_dir(snk_conn, f"{snk_home}/logs")
         await _ensure_remote_dir(snk_conn, f"{snk_home}/flinke2c-conf")
         await _ensure_remote_dir(snk_conn, f"{snk_home}/flinke2c-lib")
@@ -3803,7 +3945,8 @@ async def run_experiments(
             await _ensure_remote_dir(worker_conns[wn.id], f"{wh}/flinke2c-lib")
 
         if not skip_data_upload:
-            await _sync_source_data(src, src_home, key_path)
+            for host in source_hosts.values():
+                await _sync_source_data(host.node, host.home, key_path)
 
         # Sync Flink lib JARs to snk and all workers
         lib_jars = sorted(FLINK_LIB_DIR.glob("*.jar")) if FLINK_LIB_DIR.exists() else []
@@ -3831,6 +3974,7 @@ async def run_experiments(
                     snk=snk,
                     snk_conn=snk_conn,
                     snk_home=snk_home,
+                    sources=sources,
                     worker_nodes=worker_nodes,
                     worker_conns=worker_conns,
                     worker_homes=worker_homes,
@@ -3840,6 +3984,11 @@ async def run_experiments(
                     latency=latency,
                 )
             elif exp.system == "nes":
+                if len(source_hosts) > 1:
+                    raise ValueError(
+                        f"system 'nes' supports one source node only; the topology spreads the generators over "
+                        f"{sorted(source_hosts)}"
+                    )
                 await _run_nes_experiment(
                     exp=exp,
                     topology_file=topology_file,
@@ -3878,6 +4027,7 @@ async def run_experiments(
                             snk_conn=snk_conn,
                             snk_home=snk_home,
                             snk=snk,
+                            sources=sources,
                             worker_nodes=worker_nodes,
                             worker_conns=worker_conns,
                             worker_homes=worker_homes,
@@ -3912,6 +4062,8 @@ async def run_experiments(
             conn.close()
         snk_conn.close()
         src_conn.close()
+        for conn in extra_src_conns.values():
+            conn.close()
 
 
 async def run_profiles(
@@ -3944,6 +4096,8 @@ async def run_profiles(
             "No node with node_type='source' found in topology. "
             "The source node runs the TCP sources."
         )
+    if len(src_list) > 1:
+        raise ValueError(f"profiling supports one source node only; the topology has {[n.id for n in src_list]}")
     src = src_list[0]
 
     sink_list = [n for n in nodes.values() if n.node_type == "sink"]

@@ -8,7 +8,7 @@ from cli import nes_oss
 from cli.experiment import load_experiments
 
 ROOT = Path(__file__).resolve().parents[1]
-E2C = ROOT / "config/topologies/edge-to-cloud.json"
+E2C = ROOT / "config/topologies/edge-to-cloud-unsplit.json"
 QUERIES = ROOT / "exp_management/queries/nes_oss"
 
 
@@ -51,7 +51,12 @@ class NesOssSetupTests(unittest.TestCase):
         self.assertEqual(workers["10.10.0.15:18080"]["downstream"], ["10.10.0.13:18080", "10.10.0.14:18080"])
         self.assertEqual(workers["10.10.0.11:18080"]["downstream"], ["10.10.0.12:18080"])
         self.assertNotIn("downstream", workers["10.10.0.12:18080"])
-        self.assertEqual({w["max_operators"] for w in workers.values()}, {2})
+        # The bids source (N5) and the sink (N2) each take one of their worker's max_operators, as a Flink task takes a slot.
+        self.assertEqual(
+            {host: w["max_operators"] for host, w in workers.items()},
+            {"10.10.0.11:18080": 2, "10.10.0.12:18080": 1, "10.10.0.13:18080": 2, "10.10.0.14:18080": 2,
+             "10.10.0.15:18080": 1},
+        )
         self.assertEqual(workers["10.10.0.13:18080"]["data_address"], "10.10.0.13:19090")
 
     def test_all_to_all_topology_gets_a_chain(self):
@@ -74,6 +79,15 @@ class NesOssSetupTests(unittest.TestCase):
         self.assertIn("--worker.total_memory_in_bytes=1024", args)
         self.assertIn("--worker.default_query_execution.tuple_buffer_inlining=false", args)
 
+    def test_pinned_sources_count_per_query(self):
+        # q3n reads auctions and persons (both on N5 in the unsplit topology), not bids.
+        workers = {w["host"]: w["max_operators"] for w in _e2c_setup("q3n", max_operators=6)["workers"]}
+        self.assertEqual(workers["10.10.0.15:18080"], 4)
+        self.assertEqual(workers["10.10.0.12:18080"], 5)
+        self.assertEqual(workers["10.10.0.11:18080"], 6)
+        self.assertEqual(nes_oss.query_sources("SELECT * FROM bids INNER JOIN auctions ON a = b", ["bids", "auctions", "persons"]),
+                         {"bids", "auctions"})
+
     def test_max_operators(self):
         self.assertEqual(nes_oss.resolve_max_operators(5, {"nes_max_operators": 3}), 5)
         self.assertEqual(nes_oss.resolve_max_operators(None, {"nes_max_operators": 3}), 3)
@@ -91,3 +105,63 @@ class OssExperimentFileTests(unittest.TestCase):
             if e.system == "flink":
                 self.assertIn(e.placement_method, ("", "TOP_DOWN", "BOTTOM_UP"), e.name)
                 self.assertTrue((ROOT / "exp_management/queries/flink" / f"{e.query}.sql").exists(), e.query)
+
+
+class MultiSourceTests(unittest.TestCase):
+    """Split topologies run the auctions generator on its own machine (src_auctions -> N4)."""
+
+    SPLIT = ROOT / "config/topologies/edge-to-cloud.json"
+
+    def test_streams_map_to_their_source_machine(self):
+        from cli.experiment import stream_source_nodes
+
+        topo = json.loads(self.SPLIT.read_text())
+        sources = [n["id"] for n in topo["nodes"] if n["node_type"] == "source"]
+        self.assertEqual(sorted(sources), ["src", "src_auctions"])
+        self.assertEqual(
+            stream_source_nodes(topo["edges"], sources, "src"),
+            {"bids": "src", "auctions": "src_auctions", "persons": "src"},
+        )
+        unsplit = json.loads(E2C.read_text())
+        self.assertEqual(set(stream_source_nodes(unsplit["edges"], ["src"], "src").values()), {"src"})
+
+    def test_a_stream_cannot_come_from_two_machines(self):
+        from cli.experiment import stream_source_nodes
+
+        edges = [
+            {"source": "src", "target": "N5", "streams": ["bids"]},
+            {"source": "src_auctions", "target": "N4", "streams": ["bids"]},
+        ]
+        with self.assertRaises(ValueError):
+            stream_source_nodes(edges, ["src", "src_auctions"], "src")
+
+    def test_nes_sources_read_from_their_machine(self):
+        topo = json.loads(self.SPLIT.read_text())
+        addresses = {n["id"]: n["address"] for n in topo["nodes"]}
+        workers = {n["id"]: n["address"] for n in topo["nodes"] if n["node_type"] == "compute"}
+        sources = ["src", "src_auctions"]
+        setup = yaml.safe_load(nes_oss.build_setup(
+            query="q8",
+            edges=[(e["source"], e["target"]) for e in topo["edges"]],
+            workers=workers,
+            src=("src", addresses["src"]),
+            snk=("snk", addresses["snk"]),
+            max_operators=6,
+            source_attachment=nes_oss.source_attachment(topo["edges"], sources, list(workers)),
+            source_hosts={"bids": addresses["src"], "persons": addresses["src"], "auctions": addresses["src_auctions"]},
+            queries_dir=QUERIES,
+        ))
+        by_logical = {s["logical"]: s for s in setup["physical"]}
+        self.assertEqual(by_logical["auctions"]["source_config"]["socket_host"], addresses["src_auctions"])
+        self.assertEqual(by_logical["auctions"]["host"], f"{addresses['N4']}:18080")
+        self.assertEqual(by_logical["bids"]["source_config"]["socket_host"], addresses["src"])
+        self.assertEqual(by_logical["bids"]["host"], f"{addresses['N5']}:18080")
+
+    def test_flink_sql_sources_read_from_their_machine(self):
+        from cli.experiment import _rewrite_sql_tcp_source_hosts
+
+        sql = (ROOT / "exp_management/queries/flink/setup.sql").read_text()
+        out, count = _rewrite_sql_tcp_source_hosts(sql, {10000: "10.0.0.1", 10001: "10.0.0.2", 10002: "10.0.0.1"})
+        self.assertEqual(count, 3)
+        self.assertIn("'host' = '10.0.0.2',\n        'port' = '10001'", out)
+        self.assertNotIn("10.10.0.16", out)
