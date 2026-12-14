@@ -54,7 +54,7 @@ import asyncssh
 import networkx as nx
 import yaml
 
-from cli import nes_oss
+from cli import nes_oss, progress
 from cli.ssh import _expand
 from cli.topology import TopoNode, load_topology
 
@@ -127,6 +127,7 @@ class ExperimentSpec:
     nes_max_operators: Optional[int] = None  # nes_oss: operator cap per NES worker; None = query_config.yml
     nes_worker_threads: Optional[int] = None  # nes_oss: worker threads per NES worker; None = query_config.yml, else num_task_slots
     variant: str = ""               # matrix experiments: the key under `systems:` (e.g. flinke2c_td)
+    topology: str = ""              # matrix experiments: the topology short name the name ends with (e.g. e2c)
     tags: tuple = ()                # matrix experiments: extra labels for --system filters
 
 
@@ -251,7 +252,9 @@ _SPEC_KEYS = (
 )
 
 
-def _spec_from(entry: dict, raw: dict, name: str, query: str, variant: str = "", tags: tuple = ()) -> ExperimentSpec:
+def _spec_from(
+    entry: dict, raw: dict, name: str, query: str, variant: str = "", tags: tuple = (), topology: str = ""
+) -> ExperimentSpec:
     """One ExperimentSpec from an experiment entry; settings missing in the entry fall back to the file's top level."""
     def get(key, default=None):
         return entry.get(key, raw.get(key, default))
@@ -274,6 +277,7 @@ def _spec_from(entry: dict, raw: dict, name: str, query: str, variant: str = "",
         nes_worker_threads=get("nes_worker_threads"),
         variant=variant,
         tags=tags,
+        topology=topology,
     )
 
 
@@ -299,7 +303,7 @@ def load_experiments(path: str, suffix: str = "") -> list[ExperimentSpec]:
             if query in (entry.get("skip_queries") or []):
                 continue
             name = f"{variant}_{query}_{suffix}" if suffix else f"{variant}_{query}"
-            specs.append(_spec_from(entry, raw, name, query, variant, tuple(entry.get("tags") or ())))
+            specs.append(_spec_from(entry, raw, name, query, variant, tuple(entry.get("tags") or ()), suffix))
     for e in raw.get("experiments", []) or []:
         specs.append(_spec_from(e, raw, e["name"], e["query"]))
     names = [s.name for s in specs]
@@ -307,6 +311,15 @@ def load_experiments(path: str, suffix: str = "") -> list[ExperimentSpec]:
     if duplicates:
         raise KeyError(f"duplicate experiment names: {duplicates}")
     return specs
+
+
+def experiment_output_dir(output_base: Path, exp: ExperimentSpec) -> Path:
+    """Where an experiment's results go: <output_base>/<topology>/<query>/<variant> for matrix experiments (e.g.
+    results/e2c/q1/flinke2c_td), <output_base>/<name> for the explicit list. The files inside keep the full experiment
+    name (time_<name>_<rep>.csv, placement_<name>_<rep>.json, ...)."""
+    if not exp.variant:
+        return output_base / exp.name
+    return output_base.joinpath(*[p for p in (exp.topology, exp.query, exp.variant) if p])
 
 
 def placement_label(exp: ExperimentSpec) -> str:
@@ -2364,6 +2377,7 @@ async def _run_flink_repetition(
     sql-client is started here. The task placement of the job is stored in placements[rep]."""
     rep_start = int(time.time())
     print(f"\n--- Repetition {rep}/{total_reps} ---")
+    progress.repetition_started()
     sql_name = f"flink-sql-{exp.name}-r{rep}-{rep_start}"
     existing_job_ids = {
         str(j.get("id"))
@@ -3228,6 +3242,7 @@ async def _run_nes_repetition(
 ) -> None:
     rep_start = int(time.time())
     print(f"\n--- Repetition {rep}/{total_reps} ---")
+    progress.repetition_started()
 
     nes_placement = NES_PLACEMENT_STRATEGY_MAP.get(exp.placement_method.strip().upper(), "TopDown")
     payload = _json.dumps({"userQuery": query_str, "placement": nes_placement})
@@ -3614,6 +3629,7 @@ async def _run_nes_oss_repetition(
 ) -> None:
     rep_start = int(time.time())
     print(f"\n--- Repetition {rep}/{total_reps} ---")
+    progress.repetition_started()
 
     print(f"  Submitting NES query '{exp.query}'...")
     output = await _run(snk_conn, _nes_oss_cli_cmd(snk_home, "start"))
@@ -3957,7 +3973,9 @@ async def run_experiments(
                 await _sync_flink_libs(wn, worker_homes[wn.id], key_path)
 
         # Run each experiment in sequence
+        progress.current = progress.Progress(experiments, topology_file)
         for exp in experiments:
+            progress.current.start_experiment(exp.name)
             print(f"\n{'='*60}")
             print(f"Experiment : {exp.name}  [{exp.system}]")
             print(f"Query      : {exp.query}   Reps: {exp.repetitions}"
@@ -3978,7 +3996,7 @@ async def run_experiments(
                     worker_nodes=worker_nodes,
                     worker_conns=worker_conns,
                     worker_homes=worker_homes,
-                    output_dir=output_base / exp.name,
+                    output_dir=experiment_output_dir(output_base, exp),
                     qcfg=qcfg,
                     start_with_rep=start_with_rep,
                     latency=latency,
@@ -4002,7 +4020,7 @@ async def run_experiments(
                     worker_nodes=worker_nodes,
                     worker_conns=worker_conns,
                     worker_homes=worker_homes,
-                    output_dir=output_base / exp.name,
+                    output_dir=experiment_output_dir(output_base, exp),
                     qcfg=qcfg,
                     start_with_rep=start_with_rep,
                     latency=latency,
@@ -4013,6 +4031,7 @@ async def run_experiments(
                     attempt += 1
                     try:
                         if attempt > 1:
+                            progress.current.start_experiment(exp.name)
                             print(
                                 f"  Retrying Flink experiment from scratch "
                                 f"(attempt {attempt}/{FLINK_EXPERIMENT_MAX_RETRIES + 1})..."
@@ -4033,7 +4052,7 @@ async def run_experiments(
                             worker_homes=worker_homes,
                             lib_jars=lib_jars,
                             qcfg=qcfg,
-                            output_dir=output_base / exp.name,
+                            output_dir=experiment_output_dir(output_base, exp),
                             attempt=attempt,
                             start_with_rep=start_with_rep,
                             latency=latency,
@@ -4054,8 +4073,16 @@ async def run_experiments(
                         )
             else:
                 raise ValueError(f"Unknown system: {exp.system!r}. Supported: 'flink', 'nes'")
+            progress.current.finish_experiment()
 
+        progress.current.finish("done")
         print("\nAll experiments complete.")
+
+    except BaseException as exc:
+        if progress.current is not None:
+            progress.current.finish("interrupted" if isinstance(exc, (KeyboardInterrupt, asyncio.CancelledError))
+                                    else f"failed: {exc}")
+        raise
 
     finally:
         for conn in worker_conns.values():

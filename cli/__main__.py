@@ -68,8 +68,18 @@ def _read_if_exists(p: Path) -> Optional[str]:
     return p.read_text().strip() if p.exists() else None
 
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _key_path(path: str) -> Path:
+    """A key path from the environment; relative paths (e.g. .ssh/network_sim_ed25519, the repo's git-ignored runner
+    key) are relative to the repo root, so the same .env works on every machine the repo is copied to."""
+    p = Path(path).expanduser()
+    return p if p.is_absolute() else REPO_ROOT / p
+
+
 def _pub_from_priv(priv: str) -> Path:
-    p = Path(priv).expanduser()
+    p = _key_path(priv)
     return p if p.suffix == ".pub" else Path(str(p) + ".pub")
 
 
@@ -77,7 +87,7 @@ def _load_ssh_public_key() -> Optional[str]:
     """Try several env-var conventions and fall back to ~/.ssh/id_ed25519.pub."""
     for var in ("SSH_PUBLIC_KEY_PATH", "ANSIBLE_SSH_PUBLIC_KEY_PATH"):
         if p_str := os.environ.get(var):
-            if key := _read_if_exists(Path(p_str).expanduser()):
+            if key := _read_if_exists(_key_path(p_str)):
                 return key
 
     for var in ("SSH_KEY_PATH", "ANSIBLE_SSH_KEY_PATH"):
@@ -92,7 +102,7 @@ def _load_ssh_key_path() -> Optional[str]:
     for var in ("ANSIBLE_SSH_KEY_PATH", "SSH_KEY_PATH"):
         p = os.environ.get(var)
         if p:
-            return _expand(p)
+            return str(_key_path(p))
     default = Path.home() / ".ssh" / "id_ed25519"
     return str(default) if default.exists() else None
 
@@ -934,6 +944,12 @@ def profile_cmd(
         )
     except RuntimeError as exc:
         raise click.ClickException(str(exc)) from exc
+
+
+from cli.remote import local_status_cmd, remote  # noqa: E402
+
+main.add_command(remote)
+main.add_command(local_status_cmd)
 
 
 if __name__ == "__main__":

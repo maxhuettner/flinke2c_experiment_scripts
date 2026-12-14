@@ -22,13 +22,12 @@
 #
 # q3, q4 and q7 have unwindowed joins, which NES does not support, so every system runs their windowed variants q3n, q4n
 # and q7n (see queries/flink/q3n.sql, q4n.sql, q7n.sql). q5 and q7n give wrong results on NES (self-joins of the bids
-# source), so they are not in `queries`; to run them on Flink only, add them and give the nes variants
-# `skip_queries: [q5, q7n]`. q1/q2 read only bids and are unaffected by the split (-q q3n -q q4n -q q8 for the
-# split-relevant ones).
+# source), so they run on the Flink variants only (the nes variants have `skip_queries: [q5, q7n]`). q1, q2, q5 and
+# q7n read only bids and are unaffected by the split (-q q3n -q q4n -q q8 for the split-relevant ones).
 
-repetitions: 2
+repetitions: 10
 
-queries: [q1, q2, q3n, q4n, q8]
+queries: [q1, q2, q3n, q4n, q8, q5, q7n]
 
 systems:
   # Flink 2.2 default scheduler (sources cannot be pinned)
@@ -48,14 +47,17 @@ systems:
   nes_oss:
     system: nes_oss
     tags: [nes]
+    skip_queries: [q5, q7n]
   nes_oss_td:
     system: nes_oss
     placement_method: TOP_DOWN
     tags: [nes, bfs]
+    skip_queries: [q5, q7n]
   nes_oss_bu:
     system: nes_oss
     placement_method: BOTTOM_UP
     tags: [nes, bfs]
+    skip_queries: [q5, q7n]
   # Not part of the paper's comparison right now:
   # flink_det:
   #   system: flink

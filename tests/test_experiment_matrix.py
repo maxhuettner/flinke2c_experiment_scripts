@@ -8,7 +8,9 @@ import click
 import yaml
 
 import cli.__main__ as sim
-from cli.experiment import load_experiments, placement_label, select_experiments, topology_short_name
+from cli.experiment import (
+    ExperimentSpec, experiment_output_dir, load_experiments, placement_label, select_experiments, topology_short_name,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 TOPOS = ROOT / "config/topologies"
@@ -18,11 +20,19 @@ OSS = ROOT / "exp_management/experiments.oss.yml"
 class MatrixTests(unittest.TestCase):
     def test_matrix_expands_queries_times_variants(self):
         exps = load_experiments(str(OSS), suffix="wans")
-        self.assertEqual(len(exps), 5 * 6)
+        self.assertEqual(len(exps), 5 * 6 + 2 * 3)  # q5, q7n: Flink variants only
         e = next(e for e in exps if e.name == "flinke2c_td_q3n_wans")
         reps = yaml.safe_load(OSS.read_text())["repetitions"]
         self.assertEqual((e.system, e.query, e.placement_method, e.repetitions), ("flink", "q3n", "TOP_DOWN", reps))
         self.assertEqual(e.graphml_file, "")  # flinke2c uses <topology stem>.graphml
+
+    def test_output_dir_is_topology_query_variant(self):
+        exps = {e.name: e for e in load_experiments(str(OSS), suffix="e2c")}
+        base = Path("results")
+        self.assertEqual(experiment_output_dir(base, exps["flinke2c_td_q1_e2c"]), base / "e2c" / "q1" / "flinke2c_td")
+        self.assertEqual(experiment_output_dir(base, exps["nes_oss_q4n_e2c"]), base / "e2c" / "q4n" / "nes_oss")
+        legacy = ExperimentSpec(name="old_exp", query="q1")
+        self.assertEqual(experiment_output_dir(base, legacy), base / "old_exp")
 
     def test_variant_query_restrictions_and_legacy_list(self):
         with tempfile.NamedTemporaryFile("w", suffix=".yml", delete=False) as f:
@@ -47,7 +57,8 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(names(queries=("q3n",), systems=("flinke2c",), placements=("td",)), ["flinke2c_td_q3n_e2c"])
         self.assertEqual(names(queries=("q1",), placements=("ILP",)), ["nes_oss_q1_e2c"])
         self.assertEqual(names(queries=("q1",), placements=("default",)), ["flink_q1_e2c", "nes_oss_q1_e2c"])
-        self.assertEqual(len(names(systems=("flink",))), 15)          # engine: flink + flinke2c
+        self.assertEqual(len(names(systems=("flink",))), 21)          # engine: flink + flinke2c, 7 queries
+        self.assertEqual(names(queries=("q5",), systems=("nes_oss",)), [])  # Flink-only query
         self.assertEqual(len(names(systems=("bfs",), queries=("q8",))), 4)
         self.assertEqual(names(names=("nes_oss_bu_q4n_*",)), ["nes_oss_bu_q4n_e2c"])
         self.assertEqual(placement_label(next(e for e in exps if e.name == "flink_q1_e2c")), "DEFAULT")

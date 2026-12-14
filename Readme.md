@@ -79,5 +79,7 @@ sim destroy -f config/topologies/edge-heavy.json
 
 - `sim setup` provisions cloud machines if needed, generates the Ansible inventory and runs Ansible.
 - `sim experiment` uploads `exp_management/source_data/` before the first run unless `--skip-data-upload` is set.
-- Logs go to `results/<name>/<experiment-name>/`.
+- Logs go to `<output-dir>/<experiment-name>/` for an explicit `experiments:` list, and to
+  `<output-dir>/<topology>/<query>/<system>/` (e.g. `results/e2c/q1/flinke2c_td/`) for a matrix file with `queries:` and
+  `systems:` such as `experiments.oss.yml`. The files inside keep the full experiment name (`flinke2c_td_q1_e2c`).
 - Per-query settings such as `num_task_slots` are in `exp_management/configs/flink/query_config.yml` and can be overridden in the experiment YAML.

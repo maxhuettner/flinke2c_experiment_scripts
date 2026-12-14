@@ -20,9 +20,11 @@
 #   q3n (13)       -  -  3  1  0  0  0  0      6
 #   q8 (13)        -  -  3  1  0  0  0  0      6
 #   q4n (19)       -  -  -  -  5  3  1  0      9
+#   q7n (11)       -  -  2  0  0  0  0  0      5   (Flink only)
+#   q5 (14)        -  -  -  -  1  0  0  0      7   (Flink only; BOTTOM_UP also needs 7)
 # nes_worker_threads: 2 for these queries, one NES worker thread per vCPU of the cloud nodes (c6g.large): NES runs a
 # pipeline on all worker threads of a node, while Flink runs one thread per task, so with 2+ tasks on a node Flink also
-# uses both cores. The capped edge nodes gain little from the second thread. q3, q4, q5, q7, q7n and the *_nes variants
+# uses both cores. The capped edge nodes gain little from the second thread. q3, q4, q7 and the *_nes variants
 # have no slots entry and use num_task_slots and nes_max_operators as before.
 #   query  Flink tasks  NES operators
 #   q1     4            2
@@ -42,7 +44,6 @@ q2:
   slots: 2
   nes_worker_threads: 2
   nes_max_operators: 1
-  bid_src_extra_arg: --num-events 2000000 # TODO: REMOVE!
 
 q3:
   num_task_slots: 2
@@ -57,10 +58,9 @@ q4_nes:
   bid_src_extra_arg: --num-events 920000
 
 q5:
-  num_task_slots: 3
+  slots: 7
   bid_src_extra_arg: --num-events 920000
   nes_restart_after_stop: true
-  nes_max_operators: 3
 
 q5_nes:
   num_task_slots: 3
@@ -91,6 +91,5 @@ q4n:
   nes_max_operators: 4
 
 q7n:
-  num_task_slots: 3
+  slots: 5
   bid_src_extra_arg: --num-events 825000
-  nes_max_operators: 3

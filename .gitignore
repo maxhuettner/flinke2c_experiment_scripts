@@ -12,3 +12,6 @@ schedulercfg**
 local_sql.json
 # topology deployed by `sim setup` (machine-local state)
 .sim/
+
+# SSH key the experiment runner uses for all nodes (never commit)
+.ssh/
