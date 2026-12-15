@@ -833,6 +833,10 @@ def _load_selected_experiments(experiments_file, topology_file, queries, systems
     show_default=True,
     help="Forward --latency to source/sink containers",
 )
+@click.option(
+    "--resume", is_flag=True,
+    help="Skip experiments whose results are already complete in OUTPUT_DIR (every repetition's sink timing file)",
+)
 @_selection_options
 def experiment_cmd(
     topology_file: Optional[str],
@@ -841,6 +845,7 @@ def experiment_cmd(
     skip_data_upload: bool,
     start_with_rep: int | None,
     latency: bool,
+    resume: bool,
     queries: tuple[str, ...],
     systems: tuple[str, ...],
     placements: tuple[str, ...],
@@ -858,8 +863,21 @@ def experiment_cmd(
 
     topology_file = _resolve_topology(topology_file)
     experiments = _load_selected_experiments(
-        experiments_file, topology_file, queries, systems, placements, names, dry_run
+        experiments_file, topology_file, queries, systems, placements, names, dry_run and not resume
     )
+    if resume:
+        from cli.experiment import experiment_complete
+
+        done = [e for e in experiments if experiment_complete(Path(output_dir), e)]
+        experiments = [e for e in experiments if e not in done]
+        print(f"Resume: {len(done)} experiment(s) already complete in {output_dir}/, {len(experiments)} to run")
+        for e in experiments:
+            print(f"  {e.name}")
+        if dry_run:
+            raise SystemExit(0)
+        if not experiments:
+            print("Nothing left to run.")
+            return
 
     ssh_key = _load_ssh_key_path()
     if not ssh_key:

@@ -7,39 +7,39 @@ all:
         zs01:
           ansible_host: 10.0.21.81
           wireguard_endpoint: 10.0.21.81
-          ansible_user: ubuntu
+          ansible_user: mhuttner
 
         zs02:
           ansible_host: 10.0.21.82
           wireguard_endpoint: 10.0.21.82
-          ansible_user: ubuntu
+          ansible_user: mhuttner
 
         zs03:
           ansible_host: 10.0.21.83
           wireguard_endpoint: 10.0.21.83
-          ansible_user: ubuntu
+          ansible_user: mhuttner
 
         zs04:
           ansible_host: 10.0.21.84
           wireguard_endpoint: 10.0.21.84
-          ansible_user: ubuntu
+          ansible_user: mhuttner
 
         zs05:
           ansible_host: 10.0.21.85
           wireguard_endpoint: 10.0.21.85
-          ansible_user: ubuntu
+          ansible_user: mhuttner
 
         zs06:
           ansible_host: 10.0.21.86
           wireguard_endpoint: 10.0.21.86
-          ansible_user: ubuntu
+          ansible_user: mhuttner
 
         zs07:
           ansible_host: 10.0.21.87
           wireguard_endpoint: 10.0.21.87
-          ansible_user: ubuntu
+          ansible_user: mhuttner
 
         zs08:
           ansible_host: 10.0.21.88
           wireguard_endpoint: 10.0.21.88
-          ansible_user: ubuntu
+          ansible_user: mhuttner

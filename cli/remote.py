@@ -23,11 +23,12 @@ from cli import progress
 TMUX_SESSION = "sim"
 REMOTE_LOG = ".sim/run.log"
 RUNNER_KEY = ".ssh/network_sim_ed25519"
+LAST_ARGS = ".sim/remote-args.json"  # the arguments of the last `sim remote start`, for `sim remote resume`
 
 # Not copied: machine-local or large things the remote does not need. results/ is fetched the other way.
 RSYNC_EXCLUDES = [
     ".git/", "venv/", ".venv/", "target/", "results/", ".env", ".DS_Store", "__pycache__/", "*.egg-info/",
-    ".terraform/", "*.tfstate", "*.tfstate.*", ".sim/progress.json", ".sim/run.log", ".claude/",
+    ".terraform/", "*.tfstate", "*.tfstate.*", ".sim/progress.json", ".sim/run.log", ".sim/remote-args.json", ".claude/",
 ]
 
 
@@ -104,6 +105,10 @@ def start_cmd(sync: bool, experiment_args: tuple[str, ...]) -> None:
     """
     if not experiment_args:
         raise click.ClickException("Give the `sim experiment` arguments, e.g. -e exp_management/experiments.oss.yml")
+    _start(list(experiment_args), sync)
+
+
+def _start(experiment_args: list[str], sync: bool) -> None:
     if _running():
         raise click.ClickException(f"A run is already active on {_host()} (sim remote status / stop).")
     if sync:
@@ -111,12 +116,37 @@ def start_cmd(sync: bool, experiment_args: tuple[str, ...]) -> None:
     args = " ".join(shlex.quote(a) for a in experiment_args)
     inner = (f"PYTHONUNBUFFERED=1 venv/bin/sim experiment {args} 2>&1 | tee {REMOTE_LOG}; "
              f"echo; echo '[sim remote] run ended'; sleep 5")
-    _ssh(f"rm -f .sim/progress.json && tmux new-session -d -s {TMUX_SESSION} {shlex.quote(inner)}")
+    saved = shlex.quote(json.dumps(["experiment", *experiment_args]))
+    _ssh(f"rm -f .sim/progress.json && printf %s {saved} > {LAST_ARGS} && "
+         f"tmux new-session -d -s {TMUX_SESSION} {shlex.quote(inner)}")
     print(f"Started on {_host()}: sim experiment {args}")
     print("  sim remote status    progress and ETA")
     print("  sim remote logs -f   follow the output")
     print("  sim remote attach    open the tmux session (detach: Ctrl-b d)")
     print("  sim remote fetch     download the results")
+    print("  sim remote resume    after a failure: rerun what is not complete yet")
+
+
+@remote.command("resume")
+@click.option("--sync/--no-sync", default=True, show_default=True, help="Sync the repo first (e.g. to ship a fix)")
+def resume_cmd(sync: bool) -> None:
+    """Restart the last remote run with the same arguments plus --resume: experiments whose results are already
+    complete are skipped, the rest (including the one that failed) run again."""
+    if _running():
+        raise click.ClickException(f"The run on {_host()} is still active (sim remote status / stop).")
+    res = _ssh(f"cat {LAST_ARGS} 2>/dev/null || cat .sim/progress.json 2>/dev/null || true", capture=True, check=False)
+    try:
+        saved = json.loads(res.stdout) if res.stdout.strip() else None
+    except json.JSONDecodeError:
+        saved = None
+    if saved is None:
+        raise click.ClickException(f"No run recorded on {_host()} to resume.")
+    argv = list(saved if isinstance(saved, list) else saved["argv"])
+    if not argv or argv[0] != "experiment":
+        raise click.ClickException(f"The last run was not `sim experiment`: sim {' '.join(argv)}")
+    args = [a for a in argv[1:] if a != "--resume"] + ["--resume"]
+    print(f"Resuming: sim experiment {' '.join(args)}")
+    _start(args, sync)
 
 
 def _remote_state() -> tuple[dict | None, bool]:

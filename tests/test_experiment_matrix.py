@@ -112,3 +112,20 @@ class DeployedTopologyTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ResumeTests(unittest.TestCase):
+    def test_complete_only_when_every_repetition_has_its_sink_timing_file(self):
+        from cli.experiment import ExperimentSpec, experiment_complete
+
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d)
+            exp = ExperimentSpec(name="nes_oss_q4n_eh", query="q4n", repetitions=3, variant="nes_oss", topology="eh")
+            sink = base / "eh/q4n/nes_oss/snk/sink/nes_oss_q4n_eh"
+            self.assertFalse(experiment_complete(base, exp))
+            sink.mkdir(parents=True)
+            for i in range(2):
+                (sink / f"time_nes_oss_q4n_eh_{i}.csv").write_text("x")
+            self.assertFalse(experiment_complete(base, exp))  # failed in repetition 3
+            (sink / "time_nes_oss_q4n_eh_2.parquet").write_text("x")
+            self.assertTrue(experiment_complete(base, exp))

@@ -322,6 +322,16 @@ def experiment_output_dir(output_base: Path, exp: ExperimentSpec) -> Path:
     return output_base.joinpath(*[p for p in (exp.topology, exp.query, exp.variant) if p])
 
 
+def experiment_complete(output_base: Path, exp: ExperimentSpec) -> bool:
+    """Whether the results of every repetition of `exp` are already in its output directory: the sink's timing file
+    time_<name>_<i>.(csv|parquet) for each repetition i (written last, only for a repetition that finished)."""
+    sink_dir = experiment_output_dir(output_base, exp) / "snk"
+    if not sink_dir.is_dir():
+        return False
+    have = {p.name.rsplit(".", 1)[0] for p in sink_dir.rglob(f"time_{exp.name}_*") if p.stat().st_size > 0}
+    return all(f"time_{exp.name}_{i}" in have for i in range(exp.repetitions))
+
+
 def placement_label(exp: ExperimentSpec) -> str:
     """TOP_DOWN / BOTTOM_UP / CAPSYS / ... as configured; without placement_method: ILP for NES, else DEFAULT."""
     if exp.placement_method.strip():
@@ -3580,6 +3590,8 @@ async def _run_nes_experiment(
 NES_OSS_WORKER_READY_TIMEOUT = 60  # seconds for a NES worker to answer gRPC health checks
 NES_OSS_STATUS_POLL_INTERVAL = 10  # seconds between NES query status checks while a repetition runs
 NES_OSS_SINK_GRACE_PERIOD = 60  # seconds the sink may take to finish after NES reports the query as ended
+NES_OSS_COMPLETE_GRACE = 10  # seconds a query may take to complete after the sink closed before it is stopped
+NES_OSS_START_TIMEOUT = 45  # seconds a query may take to reach Running (nes-cli itself gives up after 15 s)
 
 
 async def _nes_oss_query_state(conn: asyncssh.SSHClientConnection, snk_home: str, query_id: str) -> Optional[str]:
@@ -3618,6 +3630,61 @@ def _nes_oss_cli_cmd(snk_home: str, command: str) -> str:
     ])
 
 
+NES_OSS_REP_ATTEMPTS = 3  # tries per repetition when the query hangs in Started (1 + 2 retries)
+
+
+class NesOssStartTimeout(RuntimeError):
+    """A NES query did not reach Running in time."""
+
+    def __init__(self, query_id: str, message: str):
+        super().__init__(message)
+        self.query_id = query_id
+
+
+NES_OSS_WORKER_LOG_FILE = "/home/nes/singleNodeWorker.log"  # NES logs to this file in the container, not stdout
+
+
+async def _save_nes_oss_worker_log(conn: asyncssh.SSHClientConnection, container: str, path: str) -> None:
+    """The worker's NES log file plus its container output (stderr: startup errors) into `path`."""
+    directory = path.rsplit("/", 1)[0]
+    await _run(
+        conn,
+        f"mkdir -p {directory} && (docker cp {container}:{NES_OSS_WORKER_LOG_FILE} {path} 2>/dev/null || : > {path})"
+        f" && docker logs {container} >> {path} 2>&1",
+        check=False,
+    )
+
+
+async def _nes_oss_start_query(conn: asyncssh.SSHClientConnection, snk_home: str) -> Optional[str]:
+    """Submit the query with `nes-cli start` and return its id. nes-cli waits a fixed 15 s for the query to reach
+    Running and fails otherwise, but compiling a large fragment on a CPU-capped edge node can take longer (q4n on
+    edge-heavy: ~10 s on N4 at 40 % CPU, more while the previous repetition's query still shuts down). The query keeps
+    starting after that error, so wait for it here up to NES_OSS_START_TIMEOUT instead of failing the experiment."""
+    try:
+        output = await _run(conn, _nes_oss_cli_cmd(snk_home, "start"))
+    except RuntimeError as exc:
+        slow = re.search(r"query (\d+) did not reach Running within \S+ \(state (\w+)\)", str(exc))
+        if not slow:
+            raise
+        query_id, state = slow.group(1), slow.group(2)
+        print(f"  NES query {query_id} is still starting ({state}) after nes-cli's 15 s; waiting up to "
+              f"{NES_OSS_START_TIMEOUT}s...")
+        deadline = time.monotonic() + NES_OSS_START_TIMEOUT
+        while time.monotonic() < deadline:
+            state = await _nes_oss_query_state(conn, snk_home, query_id)
+            if state in ("Running", "Completed"):
+                print(f"  NES query {query_id} is {state}.")
+                return query_id
+            if state in ("Failed", "Stopped"):
+                break
+            await asyncio.sleep(2)
+        raise NesOssStartTimeout(
+            query_id, f"NES query {query_id} did not reach Running within {NES_OSS_START_TIMEOUT}s (state {state})"
+        ) from exc
+    lines = [line.strip() for line in output.strip().splitlines() if line.strip()]
+    return lines[-1] if lines else None
+
+
 async def _run_nes_oss_repetition(
     *,
     rep: int,
@@ -3626,15 +3693,16 @@ async def _run_nes_oss_repetition(
     snk_conn: asyncssh.SSHClientConnection,
     snk_home: str,
     sink_name: str,
-) -> None:
+    retry: bool = False,
+) -> bool:
+    """Run one repetition; True if the query completed by itself, False if it had to be stopped."""
     rep_start = int(time.time())
-    print(f"\n--- Repetition {rep}/{total_reps} ---")
-    progress.repetition_started()
+    print(f"\n--- Repetition {rep}/{total_reps}" + (" (retry)" if retry else "") + " ---")
+    if not retry:
+        progress.repetition_started()
 
     print(f"  Submitting NES query '{exp.query}'...")
-    output = await _run(snk_conn, _nes_oss_cli_cmd(snk_home, "start"))
-    lines = [line.strip() for line in output.strip().splitlines() if line.strip()]
-    query_id = lines[-1] if lines else None
+    query_id = await _nes_oss_start_query(snk_conn, snk_home)
     print(f"  NES query id: {query_id}")
 
     print(f"  Waiting for repetition to finish ('{DONE_SIGNAL}')...")
@@ -3661,10 +3729,22 @@ async def _run_nes_oss_repetition(
             await asyncio.gather(sink_task, return_exceptions=True)
         status = await _run(snk_conn, _nes_oss_cli_cmd(snk_home, "status"), check=False)
         await _upload_text(snk_conn, status, f"{snk_home}/logs/nes-oss-status-rep{rep}.json")
+        completed = True
         if query_id is not None:
-            # The query normally completes on its own when the sources close; stop it in case it did not.
-            await _run(snk_conn, _nes_oss_cli_cmd(snk_home, f"stop {query_id}"), check=False)
-    print(f"  Repetition {rep} complete.")
+            # The query normally completes on its own shortly after the sink closed; stop it if it is still running
+            # after NES_OSS_COMPLETE_GRACE seconds.
+            deadline = time.monotonic() + NES_OSS_COMPLETE_GRACE
+            while True:
+                state = await _nes_oss_query_state(snk_conn, snk_home, query_id)
+                completed = state == "Completed"
+                if completed or state in ("Stopped", "Failed") or time.monotonic() >= deadline:
+                    break
+                await asyncio.sleep(1)
+            if not completed:
+                print(f"  NES query {query_id} is still {state} {NES_OSS_COMPLETE_GRACE}s after the sink closed; stopping it.")
+                await _run(snk_conn, _nes_oss_cli_cmd(snk_home, f"stop {query_id}"), check=False)
+    print(f"  Repetition {rep} complete." + ("" if completed else " (the query had to be stopped)"))
+    return completed
 
 
 async def _run_nes_oss_experiment(
@@ -3701,6 +3781,9 @@ async def _run_nes_oss_experiment(
         else per_query.get("nes_worker_threads", task_slots)
     )
     max_operators = nes_oss.resolve_max_operators(exp.nes_max_operators, per_query)
+    # query_config.yml `nes_restart_between_reps: true`: fresh NES workers for every repetition (off by default: a
+    # restart makes each repetition start on cold workers).
+    restart_between_reps = bool(per_query.get("nes_restart_between_reps", False))
 
     with open(topology_file) as f:
         raw_topology = _json.load(f)
@@ -3735,7 +3818,6 @@ async def _run_nes_oss_experiment(
     sink_name = f"tcp-sink-{exp_id}"
     generator_names = {"bids": bid_name, "auctions": auc_name, "persons": person_name}
     wn_names = {wn.id: f"nes-oss-worker-{wn.id}-{exp_id}" for wn in worker_nodes}
-    start_with_rep_arg = f"--start-with-rep {start_with_rep}" if start_with_rep is not None else ""
     latency_arg = "--latency" if latency else ""
     # Same source format as Flink: system flag only if the experiment sets source_schema.
     system_flag = f"--system {exp.source_schema}" if exp.source_schema else ""
@@ -3767,34 +3849,39 @@ async def _run_nes_oss_experiment(
         await _upload_text(snk_conn, setup_yaml, f"{snk_home}/nes-oss/setup.yaml")
         await _upload_text(snk_conn, setup_yaml, f"{snk_home}/logs/nes-oss-setup.yaml")
 
-        for stream, (port, schema, data_file) in STREAMS.items():
-            host, name, extra = sources[stream], generator_names[stream], (bid_extra if stream == "bids" else "")
-            print(f"  Starting {schema} source on {host.node.id}...")
-            await _run(host.conn, " ".join(filter(None, [
-                "docker run --privileged -d -i --init --network=host",
-                f"--name {name}",
-                f"-v {host.home}/logs/{stream}:/opt/tcp/logs",
-                f"-v {host.home}/data:/data:ro",
-                TCP_IMAGE,
-                f"source /data/{data_file}",
-                f"--address 0.0.0.0:{port} {system_flag} --schema {schema} --exp-name {exp.name}",
-                start_with_rep_arg,
-                latency_arg,
-                extra,
-            ])))
-            await _assert_running(host.conn, name)
+        def _rep_arg(first_rep_index: Optional[int]) -> str:
+            return f"--start-with-rep {first_rep_index}" if first_rep_index is not None else ""
 
-        print("  Starting sink...")
-        await _run(snk_conn, " ".join(filter(None, [
-            "docker run --privileged -d -i --init --network=host",
-            f"--name {sink_name}",
-            f"-v {snk_home}/logs:/opt/tcp/logs",
-            TCP_IMAGE,
-            f"sink --exp-name {exp.name}",
-            start_with_rep_arg,
-            latency_arg,
-        ])))
-        await _assert_running(snk_conn, sink_name)
+        async def _start_generators(first_rep_index: Optional[int]) -> None:
+            for stream, (port, schema, data_file) in STREAMS.items():
+                host, name, extra = sources[stream], generator_names[stream], (bid_extra if stream == "bids" else "")
+                print(f"  Starting {schema} source on {host.node.id}...")
+                await _run(host.conn, " ".join(filter(None, [
+                    "docker run --privileged -d -i --init --network=host",
+                    f"--name {name}",
+                    f"-v {host.home}/logs/{stream}:/opt/tcp/logs",
+                    f"-v {host.home}/data:/data:ro",
+                    TCP_IMAGE,
+                    f"source /data/{data_file}",
+                    f"--address 0.0.0.0:{port} {system_flag} --schema {schema} --exp-name {exp.name}",
+                    _rep_arg(first_rep_index),
+                    latency_arg,
+                    extra,
+                ])))
+                await _assert_running(host.conn, name)
+
+        async def _start_sink(first_rep_index: Optional[int]) -> None:
+            print("  Starting sink...")
+            await _run(snk_conn, " ".join(filter(None, [
+                "docker run --privileged -d -i --init --network=host",
+                f"--name {sink_name}",
+                f"-v {snk_home}/logs:/opt/tcp/logs",
+                TCP_IMAGE,
+                f"sink --exp-name {exp.name}",
+                _rep_arg(first_rep_index),
+                latency_arg,
+            ])))
+            await _assert_running(snk_conn, sink_name)
 
         async def _start_worker(wn: NodeInfo) -> None:
             total_memory_bytes = (
@@ -3816,25 +3903,80 @@ async def _run_nes_oss_experiment(
             await _assert_running(worker_conns[wn.id], wn_names[wn.id])
             await _wait_nes_oss_worker_ready(worker_conns[wn.id], wn_names[wn.id])
 
+        async def _replace_worker(wn: NodeInfo, log_suffix: str) -> None:
+            await _save_nes_oss_worker_log(
+                worker_conns[wn.id], wn_names[wn.id], f"{worker_homes[wn.id]}/logs/nes-oss-worker-{log_suffix}.log"
+            )
+            await _run(worker_conns[wn.id], f"docker rm -f {wn_names[wn.id]}", check=False)
+            await _start_worker(wn)
+
+        async def _wait_generators_ready() -> None:
+            print(f"  Waiting for TCP sources to report ready ('{READY_SIGNAL}')...")
+            await asyncio.gather(*(
+                _poll_for_pattern(sources[stream].conn, name, READY_SIGNAL, timeout=READY_TIMEOUT, label=name)
+                for stream, name in generator_names.items()
+            ))
+            print("  Sources are ready.")
+
+        async def _reset_for_retry(rep: int, attempt: int) -> None:
+            """Clean slate for repeating `rep`: fresh workers, generators and sink. Generators and sink restart their
+            repetition counter at this repetition, so its files get the right number; the partial files of the hung
+            attempt are deleted first."""
+            rep_index = (start_with_rep or 0) + rep - 1
+            print(f"  Resetting workers, generators and sink to repeat repetition {rep} "
+                  f"(attempt {attempt + 1}/{NES_OSS_REP_ATTEMPTS})...")
+            await asyncio.gather(
+                *(_run(h.conn, "docker rm -f " + " ".join(
+                    n for st, n in generator_names.items() if sources[st].node.id == h.node.id), check=False)
+                  for h in _distinct_hosts(sources)),
+                _run(snk_conn, f"docker rm -f {sink_name}", check=False),
+            )
+            partial = f"-name '*_{exp.name}_{rep_index}.*'"
+            await asyncio.gather(
+                *(_run(h.conn, f"find {h.home}/logs -type f {partial} -delete", check=False)
+                  for h in _distinct_hosts(sources)),
+                _run(snk_conn, f"find {snk_home}/logs -type f {partial} -delete", check=False),
+            )
+            await asyncio.gather(*(_replace_worker(wn, f"rep{rep}-attempt{attempt}") for wn in worker_nodes))
+            await _start_generators(rep_index)
+            await _start_sink(rep_index)
+            await _wait_generators_ready()
+
+        await _start_generators(start_with_rep)
+        await _start_sink(start_with_rep)
+
         print(f"  Starting {len(worker_nodes)} NES worker(s)...")
         await asyncio.gather(*(_start_worker(wn) for wn in worker_nodes))
 
-        print(f"  Waiting for TCP sources to report ready ('{READY_SIGNAL}')...")
-        await asyncio.gather(*(
-            _poll_for_pattern(sources[stream].conn, name, READY_SIGNAL, timeout=READY_TIMEOUT, label=name)
-            for stream, name in generator_names.items()
-        ))
-        print("  Sources are ready.")
+        await _wait_generators_ready()
 
         for rep in range(1, exp.repetitions + 1):
-            await _run_nes_oss_repetition(
-                rep=rep,
-                total_reps=exp.repetitions,
-                exp=exp,
-                snk_conn=snk_conn,
-                snk_home=snk_home,
-                sink_name=sink_name,
-            )
+            for attempt in range(1, NES_OSS_REP_ATTEMPTS + 1):
+                try:
+                    await _run_nes_oss_repetition(
+                        rep=rep,
+                        total_reps=exp.repetitions,
+                        exp=exp,
+                        snk_conn=snk_conn,
+                        snk_home=snk_home,
+                        sink_name=sink_name,
+                        retry=attempt > 1,
+                    )
+                    break
+                except NesOssStartTimeout as exc:
+                    # The query hangs in Started (seen for q4n on edge-heavy, intermittently, on fresh workers too;
+                    # the cause is unknown). Stop it and repeat the repetition on a clean slate.
+                    if attempt == NES_OSS_REP_ATTEMPTS:
+                        raise
+                    print(f"  {exc}")
+                    await _run(snk_conn, _nes_oss_cli_cmd(snk_home, f"stop {exc.query_id}"), check=False)
+                    await _reset_for_retry(rep, attempt)
+            if rep < exp.repetitions and restart_between_reps:
+                # A second q4n query on the same workers can hang in Started on N4 (edge-heavy), whether the previous
+                # one completed or had to be stopped. Fresh workers avoid that; the nes-cli catalog is kept, so the
+                # next query gets a new id.
+                print("  Restarting the NES workers before the next repetition (nes_restart_between_reps)...")
+                await asyncio.gather(*(_replace_worker(wn, f"rep{rep}") for wn in worker_nodes))
     finally:
         print("  Stopping containers...")
         for h in _distinct_hosts(sources):
@@ -3843,11 +3985,8 @@ async def _run_nes_oss_experiment(
             )
         await _graceful_stop_tcp(snk_conn, [sink_name])
         for wn in worker_nodes:
-            await _run(
-                worker_conns[wn.id],
-                f"mkdir -p {worker_homes[wn.id]}/logs && docker logs {wn_names[wn.id]} "
-                f"> {worker_homes[wn.id]}/logs/nes-oss-worker.log 2>&1",
-                check=False,
+            await _save_nes_oss_worker_log(
+                worker_conns[wn.id], wn_names[wn.id], f"{worker_homes[wn.id]}/logs/nes-oss-worker.log"
             )
             await _stop_containers(worker_conns[wn.id], [wn_names[wn.id]])
 

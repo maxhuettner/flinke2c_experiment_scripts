@@ -27,7 +27,7 @@
 
 repetitions: 10
 
-queries: [q1, q2, q3n, q4n, q8, q5, q7n]
+queries: [q1, q2, q3n, q4n, q5, q7n, q8]
 
 systems:
   # Flink 2.2 default scheduler (sources cannot be pinned)

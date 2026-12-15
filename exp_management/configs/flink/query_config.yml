@@ -86,6 +86,9 @@ q3n:
 q4n:
   slots: 9
   nes_worker_threads: 2
+  # NES: a second q4n query on the same workers can hang in Started on N4 (edge-heavy), so every repetition gets
+  # fresh NES workers (each repetition starts cold, consistently).
+  nes_restart_between_reps: true
   num_task_slots: 4
   bid_src_extra_arg: --num-events 920000
   nes_max_operators: 4
